@@ -606,6 +606,9 @@ def chat(offline: bool = typer.Option(False, help="disable web search"), router:
             if last:
                 _render(last, True)
             continue
+        if q.split(maxsplit=1)[0] in ("/good", "/bad", "/correct"):
+            _record_feedback(q, last, eng)
+            continue
         console.print("[bold blue]friendlm ›[/bold blue] ", end="")
         try:
             last = eng.respond(q, on_token=lambda s: console.print(s, end="", markup=False, highlight=False))
@@ -1118,6 +1121,7 @@ def brain_chat(checkpoint: Optional[Path] = None, size: str = "nano", offline: b
     from krishna.inference.generate import GenConfig
     path = checkpoint or _brain_ckpt_any(size)
     eng = KrishnaEngine(path, online=not offline, gen=GenConfig(max_new_tokens=max_tokens, temperature=temperature))
+    last = None
     if eng.load_error:
         log(f"[red]{eng.load_error}[/red]")
         raise typer.Exit(1)
@@ -1132,8 +1136,12 @@ def brain_chat(checkpoint: Optional[Path] = None, size: str = "nano", offline: b
             continue
         if q in ("/quit", "/exit"):
             break
+        if q.split(maxsplit=1)[0] in ("/good", "/bad", "/correct"):
+            _record_feedback(q, last, eng)
+            continue
         try:
             r = eng.respond(q)
+            last = r
         except Exception as e:
             log(f"[red]error:[/red] {escape(f'{type(e).__name__}: {e}')}")
             continue
@@ -1192,3 +1200,65 @@ def brain_doctor(size: Optional[str] = None, device: str = "auto"):
     """GPU check + Stage-0 diagnostics (same as `friendlm diagnose`)."""
     log(_gpu_stats())
     diagnose(size=size, device=device, data=True, samples=200)
+
+
+# ====================================================================== learning cortex
+def _record_feedback(q: str, last, eng) -> None:
+    """/good, /bad, /correct <better reply>: stored as PENDING; nothing is learned until approved + `brain learn`."""
+    from krishna.brain.learning import FeedbackStore
+    if last is None:
+        log("[dim]no reply to give feedback on yet[/dim]")
+        return
+    cmd, _, rest = q.partition(" ")
+    user_q = eng.history[-2]["content"] if len(eng.history) >= 2 else ""
+    if cmd == "/correct" and not rest.strip():
+        log("[dim]usage: /correct <the reply you wanted>[/dim]")
+        return
+    fid = FeedbackStore().add(user_q, last.text, {"/good": 1, "/bad": -1, "/correct": -1}[cmd], rest.strip(),
+                              session=eng.session)
+    log(f"[dim]feedback #{fid} stored as PENDING. Review: friendlm brain feedback list / approve {fid}[/dim]")
+
+
+@brain_app.command("feedback")
+def brain_feedback(action: str = typer.Argument("list", help="list | approve | reject"),
+                   ids: list[int] = typer.Argument(None), status: Optional[str] = None):
+    """Review stored feedback. Only APPROVED items are ever used for learning."""
+    from rich.markup import escape
+    from krishna.brain.learning import FeedbackStore
+    st = FeedbackStore()
+    if action == "list":
+        t = Table(title="feedback")
+        for c in ("id", "status", "rating", "query", "reply", "correction"):
+            t.add_column(c)
+        for f in st.list(status):
+            t.add_row(str(f["id"]), f["status"], str(f["rating"]), escape(f["query"][:40]), escape(f["reply"][:40]),
+                      escape(f["correction"][:40]))
+        log(t)
+    elif action in ("approve", "reject"):
+        for i in ids or []:
+            ok = st.set_status(i, "approved" if action == "approve" else "rejected")
+            log(f"#{i}: {'ok' if ok else 'not found'}")
+    else:
+        raise typer.BadParameter("action must be list, approve or reject")
+
+
+@brain_app.command("learn")
+def brain_learn(checkpoint: Optional[Path] = None, size: str = "nano", steps: int = 60, lr: float = 5e-5,
+                replay_ratio: int = 8, ewc_lambda: float = typer.Option(0.0, help=">0 adds the EWC penalty"),
+                unlikelihood: float = 0.5, max_regress: float = 0.02, device: str = "auto"):
+    """Offline learning from APPROVED feedback with replay (+ optional EWC); validated, otherwise rolled back."""
+    from krishna.brain.learning import learn_from_feedback
+    path = checkpoint or _brain_ckpt_any(size)
+    res = learn_from_feedback(path, _tok(), _device(device), log=log, steps=steps, lr=lr, replay_ratio=replay_ratio,
+                              ewc_lambda=ewc_lambda, unlikelihood_w=unlikelihood, max_regress=max_regress)
+    colour = {"accepted": "green", "rejected": "red"}.get(res["status"], "yellow")
+    log(f"[{colour}]{res['status']}[/{colour}]  " + json.dumps({k: v for k, v in res.items() if k != "status"},
+                                                                default=str)[:900])
+
+
+@brain_app.command("rollback")
+def brain_rollback(checkpoint: Optional[Path] = None, size: str = "nano"):
+    """Restore the checkpoint saved before the last accepted `brain learn`."""
+    from krishna.brain.learning import rollback
+    path = checkpoint or _brain_ckpt_any(size)
+    log("rolled back" if rollback(path) else f"no best.prev.pt next to {path}")

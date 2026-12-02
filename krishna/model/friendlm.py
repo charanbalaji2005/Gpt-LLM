@@ -212,7 +212,7 @@ class FriendLM(nn.Module):
         logits = self.backbone.lm_head(h)
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), targets.view(-1),
+            loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1),
                                    reduction="none").view_as(targets)
             m = loss_mask.float() if loss_mask is not None else (targets != -100).float()
             loss = (loss * m).sum() / m.sum().clamp(min=1.0)

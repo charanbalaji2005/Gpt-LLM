@@ -72,3 +72,49 @@ friendlm brain evaluate-reasoning --size nano
 * PTY/ConPTY interactive sessions and the web terminal frontend (OSIE 4, 18) are not implemented.
 * Speech (auditory cortex), vision and the spiking-network experiment from the KNB spec are not implemented.
 * Rename scope ("gpt") awaits the user.
+
+## FriendLM V2 / KNB-V2 implementation inventory (2026-12-02, night)
+
+Legend: **impl** = code exists and is wired into the CLI · **tested** = automated tests with real assertions ·
+**trained** = trained on real data with saved results · **validated** = passed a held-out evaluation gate.
+Nothing in V2 is trained or validated yet: the foundation model (knb-tiny pretrain, started by friendlm-32 at
+20:47, run 13) must pass `friendlm evaluate conversation` first. Full suite: **312 passed, 2 skipped**.
+
+| Spec | Module | Status | Where / command |
+|---|---|---|---|
+| 2 | MHA/MQA/GQA, sliding-window local+global (trimmed KV cache), MLA compressed KV, GLU variants, RoPE scaling | impl, tested | model/transformer.py · `--set attn_type=mla` |
+| 3 | Multi-token prediction heads (causal, aligned, lambda_mtp) | impl, tested | `train mtp` |
+| 4 | Sparse MoE FFN (top-k, capacity, shared expert, balance + z-loss, collapse detection) | impl, tested | `--set ffn_type=moe`, knb-v2-moe |
+| 7 | Contrastive embeddings (InfoNCE, semi-hard triplet, SupCon), held-out retrieval eval | impl, tested | `train contrastive` |
+| 8 | Concept engine (hierarchy, bottleneck, composition, unseen-pair eval) | impl, tested (synthetic) | `train concepts` |
+| 9 | Knowledge graph (provenance, verified flag), GCN/GAT/R-GCN, link prediction, multi-hop | impl, tested | `kg extract/path/train` (synthetic family KG MRR 0.067 vs chance 0.022) |
+| 10-11 | Causal (SCM intervention, counterfactual, confounding, temporal) + abstract (analogy, sequences, composed rules w/ held-out compositions, abduction, CSP) environments | impl, tested | `train causal`, `train rlvr --domains ...` |
+| 12, 15 | World model (ensemble GRU, uncertainty, contrastive) + goal agent (plan in imagination, verify in env, replan) | impl, tested (grid world) | `train world-model` |
+| 13-14 | RLRE (fixed/ACT halting, ponder cost) | impl, tested | `brain train-reasoning` |
+| 16-18 | KNB modules, global workspace, ANCF | impl, tested | `brain train` |
+| 26-29 | HCCE runtime, planner, verifier, metacognition + calibration (ECE/Brier/selective) | impl, tested | `brain train-hcce`, `evaluate calibration` |
+| 32 | DPO with frozen reference, length-bias monitoring, gate | impl, tested | `train preference` |
+| 33, 35 | RLVR (GRPO-style), 19 verifiable domains, self-play with verified-only capped replay | impl, tested | `train rlvr`, `train self-play` |
+| 36 | Learning cortex (approved feedback, replay, unlikelihood, EWC, rollback) | impl, tested | `brain feedback/learn/rollback` |
+| 25 | OSIE validator/executor/tools/planner/troubleshooting + persistent sessions | impl, tested | `terminal ...` |
+| 38 | Voice: WAV, log-mel, VAD, speech encoder + CTC (from scratch); pretrained STT/TTS optional + labelled | impl, tested; **no STT/TTS installed** | `voice --file x.wav` |
+| 39 | Vision: PNG/PPM decoder, ViT/CNN, visual prefix, CLIP alignment | impl, tested; **no image dataset** | `vision train-clip data.jsonl` |
+| 43 | AdamW / Lion / Adafactor / SGD, layer-wise LR, EMA | impl, tested | `--optimizer --layer-decay --ema` |
+| 45 | Selective SSM mixer (pure/hybrid, recurrent cache) | impl, tested | `--set ssm_every=2`, knb-v2-ssm |
+| 46 | Weight-only INT8 / packed INT4 + dynamic INT8, measured KL/loss cost | impl, tested | `model quantize` |
+| 47 | SafeTensors, TorchScript, ONNX (needs `onnx`), GGUF v3 container (not runnable by llama.cpp) | impl, tested | `model export` |
+| 2, 49 | Exact params / active params / FLOPs / KV bytes; knb-v2-dense/moe/recurrent/ssm/longctx presets | impl, tested | `model info --detailed <preset>` |
+| 50 | benchmark (TTFT, tok/s, VRAM) | impl | `benchmark` |
+
+Measured on this PC: knb-v2-moe 62.3M total / 36.3M active params; MLA halves knb-tiny's KV cache (2 KB vs
+4 KB per token); OSIE validator 30/30, 0 unsafe auto-runs.
+
+**Not implemented (honest gaps):** NER / POS / dependency parsing / SRL / coreference / NLI heads (spec 5: no
+labelled corpora downloaded: CoNLL, UD, SNLI/MultiNLI would be needed); cross-lingual alignment and IndicCorp
+(spec 37: no parallel / Indic data); FAISS index (faiss not installed; torch fallback only); ConPTY (needs
+pywinpty); OCR / captioning / VQA training (no image datasets); STT/TTS engines (not installed); process-supervision
+heads (spec 34: no step-level labels); speculative decoding (spec 46); curriculum scheduler over difficulty
+(spec 31: generators expose difficulty, no scheduler yet); unified multi-objective trainer with gradient-conflict
+mitigation (spec 42: objectives are trained by their own stages).
+New dependencies: none (everything above uses PyTorch + stdlib). Optional: onnx, faiss-cpu, pywinpty,
+faster-whisper, sounddevice, Pillow.

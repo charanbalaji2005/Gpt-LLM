@@ -21,7 +21,7 @@ Every number below was produced by a command that was actually run. Nothing here
 | - | OSIE (terminal assistant) | deterministic safety/executor/tools/planner/terminal done; neural command model needs training |
 | - | Rename to "gpt" | **waiting for the user to define the scope** |
 
-Tests: `pytest -q` -> **226 passed, 1 skipped**.
+Tests: `pytest -q` -> **242 passed, 1 skipped** (incl. friendlm-d8 HCCE additions, c5ac35f, verified by friendlm-2e).
 
 ## Stage-0 root causes (measured on the real checkpoints and data)
 
@@ -60,6 +60,8 @@ friendlm evaluate conversation --size nano          # Phase-4 gate
 # only after the gate passes:
 friendlm brain train-reasoning --size nano --mode fixed --iters 4
 friendlm brain train --size nano --steps 2000       # heads, planner, workspace, ANCF, verifier
+friendlm brain train-hcce --size nano               # hard-negative verifier + memory scorer (friendlm-d8, c5ac35f)
+friendlm brain evaluate-hcce --size nano
 friendlm brain ablation --size nano                 # B0-B7
 friendlm brain evaluate-reasoning --size nano
 ```

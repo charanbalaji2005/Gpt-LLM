@@ -1555,3 +1555,94 @@ def train_mtp(size: str = "nano", depth: int = typer.Option(4, help="predict the
     train_pretrain(size=size, steps=steps, batch=batch, accum=accum, lr=lr, seq=seq, device=device,
                    grad_ckpt=grad_ckpt, resume=False, set_=[f"mtp_depth={depth}", f"mtp_weight={weight}"],
                    out=f"{size}_pretrain_mtp{depth}")
+
+
+def _ckpt_for(size: str, stages=("hcce", "brain", "memory", "sft")) -> Path:
+    for st in stages:
+        p = C.CKPT_DIR / f"{size}_{st}" / "best.pt"
+        if p.exists():
+            return p
+    raise typer.BadParameter(f"no trained checkpoint for size {size} (train sft first)")
+
+
+@train_app.command("preference")
+def train_preference(size: str = "nano", checkpoint: Optional[Path] = None,
+                     pairs: Optional[Path] = typer.Option(None, help="JSONL of human-approved {prompt, chosen, rejected}"),
+                     use_feedback: bool = typer.Option(True, help="also use approved /correct feedback"),
+                     beta: float = 0.1, lr: float = 5e-6, steps: int = 100, batch: int = 4, device: str = "auto"):
+    """Direct Preference Optimisation against a frozen reference copy; validated, else saved as rejected."""
+    from krishna.brain.learning import FeedbackStore
+    from krishna.training.preference import load_pairs, train_dpo
+    ck = checkpoint or _ckpt_for(size)
+    ps = load_pairs(pairs, FeedbackStore() if use_feedback else None)
+    log(f"{len(ps)} approved preference pairs · init {ck}")
+    res = train_dpo(ck, _tok(), _device(device), ps, beta=beta, lr=lr, steps=steps, batch=batch, log=log)
+    log(json.dumps(res, indent=1, default=str)[:2500])
+
+
+@train_app.command("rlvr")
+def train_rlvr_cmd(size: str = "nano", checkpoint: Optional[Path] = None, steps: int = 100, group: int = 4,
+                   prompts: int = 4, difficulty: int = 1,
+                   domains: Optional[str] = typer.Option(None, help="comma list from krishna.training.selfplay.DOMAINS"),
+                   lr: float = 2e-6, kl: float = 0.05, temperature: float = 0.9, device: str = "auto"):
+    """Reinforcement learning with VERIFIABLE rewards (GRPO-style group advantages, KL to a frozen reference)."""
+    from krishna.training.preference import train_rlvr
+    ck = checkpoint or _ckpt_for(size)
+    res = train_rlvr(ck, _tok(), _device(device), steps=steps, group=group, prompts_per_step=prompts,
+                     difficulty=difficulty, domains=domains.split(",") if domains else None, lr=lr, kl_coef=kl,
+                     temperature=temperature, log=log)
+    log(json.dumps(res, indent=1, default=str)[:2500])
+
+
+@train_app.command("self-play")
+def train_self_play(size: str = "nano", checkpoint: Optional[Path] = None, per_domain: int = 50, difficulty: int = 1,
+                    max_synthetic_frac: float = typer.Option(0.2, help="cap: verified synthetic records <= this x real "
+                                                                        "reasoning+math training records"),
+                    device: str = "auto", seed: int = 0):
+    """The model attempts generated tasks; ONLY checker-verified answers are kept (deduplicated, capped) in
+    datasets/raw/reasoning/selfplay__verified for the next `dataset prepare`. Reports accuracy per domain."""
+    import torch
+    from krishna.inference.generate import GenConfig
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.preference import _sample
+    from krishna.training.selfplay import DOMAINS, collect_verified, task_batch, verify
+    ck = checkpoint or _ckpt_for(size)
+    tok, dev = _tok(), _device(device)
+    model, _ = FriendLM.load(ck, dev)
+    model.eval()
+    out_dir = C.RAW_DIR / "reasoning" / "selfplay__verified"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    f = out_dir / "selfplay.jsonl"
+    seen = set()
+    if f.exists():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            seen.add(r.get("uid"))
+    real = 0
+    for name in ("chat_reasoning", "chat_math"):
+        p = C.PROCESSED_DIR / "train" / f"{name}.jsonl"
+        if p.exists():
+            with open(p, encoding="utf-8") as fh:
+                real += sum(1 for _ in fh)
+    budget = int(max_synthetic_frac * real) - len(seen)
+    t = Table(title=f"self-play · {ck} · difficulty {difficulty}")
+    for c in ("domain", "attempted", "verified correct"):
+        t.add_column(c)
+    kept = []
+    for i, dom in enumerate(DOMAINS):
+        tasks = task_batch(per_domain, difficulty, [dom], seed=seed * 101 + i)
+        atts = []
+        for task in tasks:
+            text = _sample(model, tok, task.prompt, GenConfig(max_new_tokens=64, temperature=0.0))
+            atts.append((task, text, verify(task, text)[0]))
+        t.add_row(dom, str(len(atts)), f"{sum(a[2] for a in atts) / max(1, len(atts)):.1%}")
+        kept += collect_verified(atts, seen)                          # verified, deduplicated, uid included
+    log(t)
+    if budget <= 0:
+        log(f"[yellow]synthetic cap reached ({len(seen)} stored, real {real}); nothing added[/yellow]")
+        return
+    kept = kept[:budget]
+    with open(f, "a", encoding="utf-8") as fh:
+        for r in kept:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    log(f"added {len(kept)} verified records -> {f} (cap {max_synthetic_frac:.0%} of {real} real records)")

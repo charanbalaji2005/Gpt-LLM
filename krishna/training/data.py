@@ -63,8 +63,15 @@ def pretrain_bin_is_stale(split: str, data_dir: Path | None = None) -> tuple[boo
 CHAT_CAP_FRAC = {"code": 0.15, "dsa": 0.15, "information": 0.25, "math": 0.15, "friendly": 0.35, "reasoning": 0.1}
 
 
+def _encode_many(tok: KrishnaTokenizer, texts: list[str]) -> list[list[int]]:
+    """Batched encode: the Rust tokenizer parallelises encode_batch across all CPU cores
+    (per-line encode was single-threaded and took tens of minutes on ~1 GB of text)."""
+    return [e.ids for e in tok.tok.encode_batch(texts, add_special_tokens=False)]
+
+
 def build_pretrain_bin(tok: KrishnaTokenizer, split: str, log=print, chat_cap_frac: dict | None = None,
-                       seed: int = 0) -> Path:
+                       seed: int = 0, batch_lines: int = 2000) -> Path:
+    import time
     from krishna.data.cleaning import fix_placeholders
     caps = {**CHAT_CAP_FRAC, **(chat_cap_frac or {})}
     src = PROCESSED_DIR / split / "pretrain.jsonl"
@@ -72,18 +79,30 @@ def build_pretrain_bin(tok: KrishnaTokenizer, split: str, log=print, chat_cap_fr
     dtype = np.uint16 if tok.vocab_size < 65536 else np.uint32
     n_text, composition = 0, {}
     tmp = out.with_suffix(".bin.tmp")
+    t0, last_log = time.time(), time.time()
     with open(tmp, "wb") as fo:
         if src.exists():
+            total_bytes = max(1, src.stat().st_size)
             with open(src, encoding="utf-8") as fi:
-                buf: list[int] = []
+                batch: list[str] = []
+
+                def flush():
+                    nonlocal n_text
+                    ids = [i for seq in _encode_many(tok, batch) for i in (*seq, tok.eos_id)]
+                    np.asarray(ids, dtype=dtype).tofile(fo)
+                    n_text += len(ids)
+                    batch.clear()
+
                 for line in fi:
-                    buf.extend(tok.encode(fix_placeholders(json.loads(line)["text"])) + [tok.eos_id])
-                    if len(buf) > 1_000_000:
-                        np.asarray(buf, dtype=dtype).tofile(fo)
-                        n_text += len(buf)
-                        buf = []
-                np.asarray(buf, dtype=dtype).tofile(fo)
-                n_text += len(buf)
+                    batch.append(fix_placeholders(json.loads(line)["text"]))
+                    if len(batch) >= batch_lines:
+                        flush()
+                        if time.time() - last_log > 30:
+                            last_log = time.time()
+                            log(f"    {split} text: {fi.buffer.tell() / total_bytes:.0%} read, {n_text:,} tokens, "
+                                f"{time.time() - t0:.0f}s")
+                if batch:
+                    flush()
         composition["text"] = n_text
         # chat data also teaches language: append flattened chats, capped per task, randomly subsampled
         rnd = random.Random(seed)
@@ -93,23 +112,31 @@ def build_pretrain_bin(tok: KrishnaTokenizer, split: str, log=print, chat_cap_fr
             with open(f, encoding="utf-8") as fi:
                 lines = fi.readlines()
             rnd.shuffle(lines)
-            buf, used = [], 0
-            for line in lines:
-                r = json.loads(line)
-                t = fix_placeholders("\n".join(m["content"] for m in r["messages"]))
-                ids = tok.encode(t) + [tok.eos_id]
-                if cap is not None and used + len(ids) > cap:
+            used, full = 0, False
+            for s in range(0, len(lines), batch_lines):
+                texts = []
+                for line in lines[s:s + batch_lines]:
+                    r = json.loads(line)
+                    texts.append(fix_placeholders("\n".join(m["content"] for m in r["messages"])))
+                buf: list[int] = []
+                for seq in _encode_many(tok, texts):
+                    n = len(seq) + 1
+                    if cap is not None and used + n > cap:
+                        full = True
+                        break
+                    buf.extend(seq)
+                    buf.append(tok.eos_id)
+                    used += n
+                np.asarray(buf, dtype=dtype).tofile(fo)
+                if full:
                     break
-                buf.extend(ids)
-                used += len(ids)
-            np.asarray(buf, dtype=dtype).tofile(fo)
             composition[f.stem] = used
     tmp.replace(out)
     n = sum(composition.values())
     (out.with_suffix(".meta.json")).write_text(json.dumps(
         {"tokens": n, "dtype": np.dtype(dtype).name, "composition": composition,
          "sources": _bin_sources(split)}, indent=1))
-    log(f"  {split}: {n:,} tokens -> {out}  composition: " +
+    log(f"  {split}: {n:,} tokens -> {out} in {time.time() - t0:.0f}s  composition: " +
         ", ".join(f"{k} {v / max(1, n):.0%}" for k, v in composition.items()))
     return out
 

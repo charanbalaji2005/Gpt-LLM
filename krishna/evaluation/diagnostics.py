@@ -258,7 +258,7 @@ def audit_model(model, tok, split: str = "val", seq_len: int = 128, data_dir: Pa
     full = torch.tensor(ids, device=dev)[None]
     tid = torch.tensor([0], device=dev)
     ref = model(full, task_ids=tid)["logits"].float()[0]
-    cache = [(None, None)] * model.cfg.n_layers
+    cache = model.empty_cache()
     split_at = len(ids) // 2
     o = model(full[:, :split_at], task_ids=tid, kv_cache=cache, start_pos=0)
     outs = [o["logits"].float()[0]]

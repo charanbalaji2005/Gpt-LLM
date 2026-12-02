@@ -54,6 +54,11 @@ class ModelConfig:
                                  # gated_add: legacy additive memory (checkpoints before 2026-12-02)
     memory_cell: str = "lstm"    # lstm | gru (comparative alternative)
     memory_slots: int = 4        # memory vectors the Transformer can attend to
+    # Recurrent Latent Reasoning Engine (krishna/brain/reasoning.py). 0 = off (plain language model).
+    reason_iters: int = 0        # maximum recurrent iterations of the shared reasoning block (1-8)
+    reason_min_iters: int = 1
+    reason_mode: str = "act"     # act: learned halting (adaptive depth) | fixed: always reason_iters
+    ponder_weight: float = 0.01  # lambda for the ACT ponder cost N+R in the training loss
 
     def to_dict(self) -> dict:
         return asdict(self)

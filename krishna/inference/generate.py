@@ -1,6 +1,7 @@
 """Autoregressive generation with KV cache, streaming and the usual samplers."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -95,10 +96,12 @@ def generate(model: FriendLM, prompt_ids: list[int], stop_ids: set[int], g: GenC
     prompt_ids = prompt_ids[-(max_ctx - g.max_new_tokens):]      # keep the most recent context
     gen = torch.Generator(device=device).manual_seed(g.seed) if g.seed is not None else None
     tid = torch.tensor([task_id], device=device) if task_id is not None else None
-    cache = [(None, None)] * model.cfg.n_layers
+    cache = model.empty_cache()
     t0 = time.perf_counter()
     x = torch.tensor(prompt_ids, device=device)[None]
     out = model(x, task_ids=tid, mem_state=mem_state, kv_cache=cache, start_pos=0)
+    # reasoning engine: the prompt runs all iterations; the reply uses the depth the prompt needed
+    depth = math.ceil(out["reason_ponder_last"]) if "reason_ponder_last" in out else None
     ttft = None
     new: list[int] = []
     pos = len(prompt_ids)
@@ -119,7 +122,10 @@ def generate(model: FriendLM, prompt_ids: list[int], stop_ids: set[int], g: GenC
         if pos >= max_ctx * 2 - 1:
             break
         out = model(torch.tensor([[nxt]], device=device), task_ids=tid, mem_state=mem_state,
-                    kv_cache=out["kv_cache"], start_pos=pos)
+                    kv_cache=out["kv_cache"], start_pos=pos, reason_depth=depth)
         pos += 1
     dt = time.perf_counter() - t0
-    return new, {"ttft_s": ttft or dt, "total_s": dt, "tokens": len(new), "tok_per_s": len(new) / max(dt, 1e-6)}
+    stats = {"ttft_s": ttft or dt, "total_s": dt, "tokens": len(new), "tok_per_s": len(new) / max(dt, 1e-6)}
+    if depth is not None:
+        stats["reason_depth"] = depth
+    return new, stats

@@ -850,3 +850,143 @@ def diagnose(size: Optional[str] = typer.Option(None, help="only checkpoints of 
             for row in e["probes"]["samples"]:
                 log(f"  [dim]{escape(row['prompt'])}[/dim] -> {escape(row['reply'][:120])}")
     log(f"[dim]full report: {r['_path']}[/dim]")
+
+
+# ====================================================================== brain (Krishna Neural Brain)
+brain_app = typer.Typer(no_args_is_help=True, help="Krishna Neural Brain: reasoning engine and cognitive modules")
+app.add_typer(brain_app, name="brain")
+
+
+def _brain_ckpt(checkpoint: Optional[Path], size: str) -> Path:
+    if checkpoint:
+        return checkpoint
+    for stage in ("reason", "memory", "sft"):
+        p = C.CKPT_DIR / f"{size}_{stage}" / "best.pt"
+        if p.exists():
+            return p
+    raise typer.BadParameter(f"no checkpoint found for size {size}; train the language model first")
+
+
+@brain_app.command("think")
+def brain_think(prompt: str, checkpoint: Optional[Path] = None, size: str = "nano", task: str = "friendly",
+                device: str = "auto", max_tokens: int = 96):
+    """Run the RAW model on one prompt and show the MEASURED reasoning depth, halting probabilities, latency
+    and VRAM (no tools, no grounding). Latent states are vectors; they are not printed as 'thoughts'."""
+    import time
+    import torch
+    from krishna.inference.generate import GenConfig, generate
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
+    dev = _device(device)
+    tok = _tok()
+    path = _brain_ckpt(checkpoint, size)
+    model, _ = FriendLM.load(path, dev)
+    model.eval()
+    ids, _ = tok.encode_chat([{"role": "user", "content": prompt}], task=task, system=SYSTEM_PROMPT,
+                             add_generation_prompt=True)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    with torch.no_grad():
+        out = model(torch.tensor(ids, device=dev)[None], task_ids=torch.tensor([TASK_INDEX[task]], device=dev))
+    stop = {tok.end_turn_id, tok.eos_id}
+    banned = {v for k, v in tok.special.items() if k not in ("<END_TURN>", "<EOS>")}
+    t0 = time.perf_counter()
+    new, st = generate(model, ids, stop, GenConfig(max_new_tokens=max_tokens, temperature=0.0),
+                       TASK_INDEX[task], None, None, banned)
+    dt = time.perf_counter() - t0
+    t = Table(title=f"brain think · {path}")
+    t.add_column("measure")
+    t.add_column("value")
+    if model.reasoner is None:
+        t.add_row("reasoning engine", "off (reason_iters=0): plain language model")
+    else:
+        t.add_row("reasoning gate tanh(beta)", f"{out['reason_gate']:.4f}  (0 = engine not yet used by the model)")
+        t.add_row("halting p per iteration (last prompt token)", str(out["reason_halts_last"]))
+        t.add_row("ponder N+R (last prompt token)", f"{out['reason_ponder_last']:.3f}")
+        t.add_row("depth used for the reply", str(st.get("reason_depth")))
+        t.add_row("mode / max iterations", f"{model.cfg.reason_mode} / {model.cfg.reason_iters}")
+    t.add_row("time to first token", f"{st['ttft_s'] * 1000:.0f} ms")
+    t.add_row("total", f"{dt * 1000:.0f} ms, {st['tokens']} tokens, {st['tok_per_s']:.0f} tok/s")
+    if dev.type == "cuda":
+        t.add_row("peak VRAM", f"{torch.cuda.max_memory_allocated() / 1e9:.3f} GB")
+    log(t)
+    from rich.markup import escape
+    log(f"[bold]reply (raw model):[/bold] {escape(tok.decode(new))}")
+
+
+@brain_app.command("train-reasoning")
+def brain_train_reasoning(size: str = "nano", iters: int = typer.Option(4, help="maximum reasoning iterations (1-8)"),
+                          mode: str = typer.Option("fixed", help="fixed (stage 1) | act (stage 2, learned halting)"),
+                          min_iters: int = 1, ponder_weight: float = 0.01, steps: int = 2000, batch: int = 16,
+                          accum: int = 2, lr: float = 1e-3, seq: int = 384, device: str = "auto",
+                          init: Optional[Path] = None, train_backbone: bool = typer.Option(
+                              False, help="also update the language model (joint optimisation stage)"),
+                          tasks: Optional[str] = typer.Option(None, help="comma list, e.g. reasoning,math")):
+    """Train the Recurrent Latent Reasoning Engine on top of a validated language model.
+    Stage order (spec): fixed depth first (--mode fixed), then learned halting (--mode act --init <fixed ckpt>),
+    then optional joint optimisation (--train-backbone). Output: checkpoints/<size>_reason[_act]/."""
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.data import ChatDataset
+    from krishna.training.trainer import Trainer, set_seed
+    tok, dev = _tok(), _device(device)
+    init = init or C.CKPT_DIR / f"{size}_sft" / "best.pt"
+    if not init.exists():
+        raise typer.BadParameter(f"{init} not found: train and validate the language model first")
+    model, extra = FriendLM.load(init, dev, overrides={"reason_iters": iters, "reason_mode": mode,
+                                                       "reason_min_iters": min_iters, "ponder_weight": ponder_weight})
+    fp = extra.get("tokenizer_fp")
+    if fp and tok.fingerprint and fp != tok.fingerprint:
+        raise typer.BadParameter(f"{init} was trained with a different tokenizer")
+    for n, p in model.named_parameters():
+        p.requires_grad_(train_backbone or n.startswith("reasoner."))
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    log(Panel(f"init {init}\nreasoner: {iters} iterations, mode {mode}, min {min_iters}, ponder weight {ponder_weight}\n"
+              f"trainable params {trainable / 1e6:.2f}M of {model.num_params() / 1e6:.2f}M "
+              f"({'joint' if train_backbone else 'language model frozen'})", title="RLRE training"))
+    task_list = tasks.split(",") if tasks else None
+    train_ds = ChatDataset(tok, "train", seq, tasks=task_list)
+    try:
+        val_ds = ChatDataset(tok, "val", seq, tasks=task_list)
+    except ValueError:
+        val_ds = None
+    tc = _train_cfg(steps, batch, accum, lr, seq, False)
+    set_seed(tc.seed)
+    out = C.CKPT_DIR / f"{size}_reason{'_act' if mode == 'act' else ''}"
+    tr = Trainer(model, tc, "reason" if mode == "fixed" else "reason_act", dev, out_dir=out)
+    tr.fit(train_ds, val_ds, train_ds.token_balanced_weights(), log=log)
+    log(f"reasoning gate after training: tanh(beta) = {model.reasoner.gate():.4f}  -> {out / 'best.pt'}")
+
+
+@brain_app.command("evaluate-reasoning")
+def brain_evaluate_reasoning(checkpoints: list[Path] = typer.Argument(None, help="e.g. nano_sft/best.pt nano_reason/best.pt"),
+                             size: str = "nano", n: int = 200, device: str = "auto",
+                             tools: bool = typer.Option(True, help="also report tool-assisted math (separately)")):
+    """Unaided neural reasoning accuracy on held-out reasoning + math (B0 vs B1 vs B2 ...)."""
+    import json as _json
+    import time
+    from krishna.brain.evaluate import evaluate_model
+    from krishna.model.friendlm import FriendLM
+    tok, dev = _tok(), _device(device)
+    paths = checkpoints or [p for p in (C.CKPT_DIR / f"{size}_sft" / "best.pt", C.CKPT_DIR / f"{size}_reason" / "best.pt",
+                                        C.CKPT_DIR / f"{size}_reason_act" / "best.pt") if p.exists()]
+    t = Table(title="Reasoning: UNAIDED model accuracy (tool-assisted shown separately)")
+    for c in ("checkpoint", "reason iters", "reasoning acc", "math acc", "math (tools)", "depth", "latency", "VRAM"):
+        t.add_column(c)
+    results = {}
+    for p in paths:
+        model, _ = FriendLM.load(p, dev)
+        log(f"· {p}")
+        r = evaluate_model(model, tok, n=n, tools=tools, log=log)
+        results[str(p)] = r
+        rr, mm = r.get("reasoning", {}), r.get("math", {})
+        t.add_row(p.parent.name, str(model.cfg.reason_iters), f"{rr.get('unaided_accuracy', float('nan')):.1%}",
+                  f"{mm.get('unaided_accuracy', float('nan')):.1%}",
+                  f"{mm.get('tool_assisted_accuracy', float('nan')):.1%}" if tools else "-",
+                  str(rr.get("mean_reason_depth")), f"{rr.get('mean_latency_s', 0):.2f}s", f"{r['peak_vram_gb']:.2f} GB")
+        del model
+    log(t)
+    outd = C.ROOT / "experiments" / "reasoning"
+    outd.mkdir(parents=True, exist_ok=True)
+    f = outd / f"eval_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    f.write_text(_json.dumps(results, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    log(f"[dim]{f}[/dim]")

@@ -136,13 +136,17 @@ class Trainer:
             return torch.autocast("cpu", enabled=False)
         return torch.autocast("cuda", dtype=self.dtype)
 
-    def _forward_loss(self, b) -> torch.Tensor:
+    def _forward_loss(self, b, train: bool = False) -> torch.Tensor:
         d = self.device
         nb = self.device.type == "cuda"
         with self._autocast():
             out = self.model(b["input_ids"].to(d, non_blocking=nb), targets=b["targets"].to(d, non_blocking=nb),
                              loss_mask=b["loss_mask"].to(d, non_blocking=nb),
                              task_ids=b["task_ids"].to(d) if b["task_ids"] is not None else None)
+        if "ponder" in out:
+            self.last_ponder = float(out["ponder"])
+        if train and out.get("aux_loss") is not None:      # thinking has a cost; validation stays pure LM loss
+            return out["loss"] + out["aux_loss"]
         return out["loss"]
 
     def _accumulate(self, batches) -> float:
@@ -156,7 +160,7 @@ class Trainer:
                     n = batch["input_ids"].shape[0]
                     for s in range(0, n, self.micro_bs):
                         mb = {k: (v[s:s + self.micro_bs] if v is not None else None) for k, v in batch.items()}
-                        loss = self._forward_loss(mb) * (mb["input_ids"].shape[0] / n) / len(batches)
+                        loss = self._forward_loss(mb, train=True) * (mb["input_ids"].shape[0] / n) / len(batches)
                         (self.scaler.scale(loss) if self.scaler else loss).backward()
                         total += loss.item()
                 return total
@@ -240,6 +244,8 @@ class Trainer:
                     hist.append(step_loss)
                     if self.step % 10 == 0:
                         vram = torch.cuda.max_memory_allocated() / 1e9 if self.device.type == "cuda" else 0.0
+                        if getattr(self, "last_ponder", None) is not None:
+                            tracking.log_metrics(run, self.step, ponder=self.last_ponder)
                         tracking.log_metrics(run, self.step, train_loss=step_loss, lr=lr_at(self.step, tc),
                                              tok_per_s=tokens_seen / (time.time() - t0), grad_norm=grad_norm,
                                              sup_tokens=tokens_seen, nonpad_tokens=nonpad_seen, peak_vram_gb=vram)

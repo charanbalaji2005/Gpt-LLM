@@ -136,21 +136,53 @@ class FriendLM(nn.Module):
                 heads = next(h for h in (cfg.n_heads, 4, 2, 1) if cfg.d_model % h == 0)
                 self.memory = RecurrentMemory(cfg.d_model, cfg.lstm_hidden, cfg.memory_slots, heads,
                                               cfg.memory_cell)
+        self.reasoner = None
+        if cfg.reason_iters > 0:
+            from krishna.brain.reasoning import RecurrentReasoner
+            self.reasoner = RecurrentReasoner(cfg)
+
+    def empty_cache(self) -> list:
+        """KV cache for generation: one entry per backbone block + one per reasoning iteration."""
+        n = self.cfg.n_layers + (self.reasoner.max_iters if self.reasoner is not None else 0)
+        return [(None, None)] * n
 
     @property
     def memory_layer(self) -> int:
         return self.cfg.n_layers // 2
 
     def forward(self, idx, targets=None, loss_mask=None, task_ids=None, mem_state=None,
-                kv_cache=None, start_pos: int = 0, return_hidden: bool = False):
+                kv_cache=None, start_pos: int = 0, return_hidden: bool = False, reason_depth: int | None = None):
         x = self.backbone.embed(idx, task_ids)
-        inject = None
+        L = self.cfg.n_layers
+        bb_cache = kv_cache[:L] if kv_cache is not None else None
+        rs_cache = None
+        if kv_cache is not None and self.reasoner is not None:
+            rs_cache = list(kv_cache[L:]) + [(None, None)] * (self.reasoner.max_iters - len(kv_cache[L:]))
+        mem_read = None
         if self.memory is not None and mem_state is not None:
             if isinstance(self.memory, LSTMMemory):
                 x = self.memory.fuse(x, mem_state[0])
             else:
-                inject = (self.memory_layer, lambda h: self.memory.read(h, mem_state))
-        h, new_cache = self.backbone.run_blocks(x, task_ids, kv_cache, start_pos, inject=inject)
+                mem_read = lambda h: self.memory.read(h, mem_state)  # noqa: E731
+        holder: dict = {}
+        inject = None
+        if self.reasoner is not None:
+            T = idx.shape[1]
+            cos = self.backbone.rope_cos[start_pos:start_pos + T]
+            sin = self.backbone.rope_sin[start_pos:start_pos + T]
+
+            def inject_fn(h):
+                if mem_read is not None:
+                    h = mem_read(h)
+                y, nc, st = self.reasoner(h, cos, sin, task_ids, rs_cache, mem_read, reason_depth)
+                holder["cache"], holder["stats"] = nc, st
+                return y
+            inject = (self.memory_layer, inject_fn)
+        elif mem_read is not None:
+            inject = (self.memory_layer, mem_read)
+        h, new_cache = self.backbone.run_blocks(x, task_ids, bb_cache, start_pos, inject=inject)
+        if new_cache is not None and self.reasoner is not None:
+            new_cache = list(new_cache) + list(holder.get("cache") or rs_cache)
         logits = self.backbone.lm_head(h)
         loss = None
         if targets is not None:
@@ -159,6 +191,14 @@ class FriendLM(nn.Module):
             m = loss_mask.float() if loss_mask is not None else (targets != -100).float()
             loss = (loss * m).sum() / m.sum().clamp(min=1.0)
         out = {"logits": logits, "loss": loss, "kv_cache": new_cache}
+        if "stats" in holder:
+            st = holder["stats"]
+            out["ponder"] = st["ponder"].float().mean()
+            out["reason_iters_last"] = float(st["iters"][:, -1].float().max())
+            out["reason_ponder_last"] = float(st["ponder"][:, -1].float().max())
+            out["reason_halts_last"] = [round(float(v), 4) for v in st["halts"][:, 0, -1]]
+            out["reason_gate"] = self.reasoner.gate()
+            out["aux_loss"] = self.cfg.ponder_weight * out["ponder"] if self.cfg.reason_mode == "act" else None
         if return_hidden:
             out["hidden"] = h
         return out
@@ -179,13 +219,19 @@ class FriendLM(nn.Module):
             pass
 
     @classmethod
-    def load(cls, path: Path, device="cpu") -> tuple["FriendLM", dict]:
+    def load(cls, path: Path, device="cpu", overrides: dict | None = None) -> tuple["FriendLM", dict]:
+        """overrides: config changes that ADD modules (e.g. reason_iters=4 on a trained language model).
+        Weights of added modules keep their identity-at-init values; everything else must match exactly."""
         ck = torch.load(path, map_location=device, weights_only=False)
         conf = dict(ck["config"])
         if "memory_type" not in conf:          # saved before 2026-12-02: the old additive memory
             conf["memory_type"] = "gated_add"
+        conf.update(overrides or {})
         model = cls(ModelConfig(**conf))
-        model.load_state_dict(ck["model"])
+        missing, unexpected = model.load_state_dict(ck["model"], strict=False)
+        bad_missing = [k for k in missing if not k.startswith("reasoner.")]
+        if bad_missing or unexpected:
+            raise RuntimeError(f"checkpoint/model mismatch: missing {bad_missing[:5]}, unexpected {unexpected[:5]}")
         return model.to(device), ck.get("extra", {})
 
     def num_params(self) -> int:

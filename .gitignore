@@ -14,3 +14,5 @@ kaggle.json
 *.safetensors
 *.bin
 reports/
+datasets/processed.*/
+prepare_v2.log

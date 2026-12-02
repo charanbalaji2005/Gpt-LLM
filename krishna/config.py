@@ -48,6 +48,23 @@ class ModelConfig:
     dropout: float = 0.0
     rope_theta: float = 10000.0
     n_tasks: int = len(TASKS)
+    # ---- architecture variants (defaults = the validated baseline; see krishna/model/transformer.py)
+    attn_type: str = "gqa"           # gqa (n_kv_heads=n_heads -> MHA, =1 -> MQA) | mla (latent, compressed KV)
+    kv_latent_dim: int = 0           # MLA latent rank (0 = d_model // 4)
+    sliding_window: int = 0          # 0 = full causal attention; >0 = local window
+    global_every: int = 0            # with sliding_window: every n-th layer stays global (local + global)
+    rope_scaling: float = 1.0        # >1: longer RoPE table and base theta * scaling (long-context experiment)
+    glu: str = "swiglu"              # swiglu | geglu | reglu
+    ffn_type: str = "dense"          # dense | moe
+    moe_experts: int = 8
+    moe_topk: int = 2
+    moe_every: int = 2               # MoE in every n-th block (others dense)
+    moe_shared: bool = True          # always-on shared expert
+    moe_capacity_factor: float = 1.25
+    moe_balance_weight: float = 0.01
+    moe_zloss_weight: float = 0.001
+    mtp_depth: int = 1               # multi-token prediction: 1 = next token only; D = also predict t+2..t+D
+    mtp_weight: float = 0.3          # lambda_mtp
     use_lstm_memory: bool = True
     lstm_hidden: int = 256
     memory_type: str = "xattn"   # xattn: attention-pooled write + gated cross-attention read (default)
@@ -93,6 +110,15 @@ PRESETS: dict[str, ModelConfig] = {
     "knb-advanced": ModelConfig("knb-advanced", n_layers=12, d_model=768, n_heads=12, n_kv_heads=4,
                                 lstm_hidden=768),
     #   ~90M params · experimental: 6.4 GB without gradient checkpointing (spills), 2.4 GB / 13k tok/s with it
+    # KNB-V2 experimental variants (all feature flags; none is used by existing checkpoints)
+    "knb-v2-dense": ModelConfig("knb-v2-dense", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512,
+                                mtp_depth=2),
+    "knb-v2-moe": ModelConfig("knb-v2-moe", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512,
+                              ffn_type="moe", moe_experts=8, moe_topk=2, moe_every=2),
+    "knb-v2-recurrent": ModelConfig("knb-v2-recurrent", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2,
+                                    lstm_hidden=512, reason_iters=4, reason_mode="act"),
+    "knb-v2-longctx": ModelConfig("knb-v2-longctx", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512,
+                                  max_seq_len=2048, sliding_window=256, global_every=4, attn_type="mla"),
 }
 
 

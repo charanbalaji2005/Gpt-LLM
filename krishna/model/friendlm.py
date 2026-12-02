@@ -140,6 +140,10 @@ class FriendLM(nn.Module):
         if cfg.reason_iters > 0:
             from krishna.brain.reasoning import RecurrentReasoner
             self.reasoner = RecurrentReasoner(cfg)
+        # Multi-token prediction (Gloeckle et al. 2024 style): head j predicts token t+1+j from the state at t.
+        # The heads only read h_t, which is causal, so future tokens never leak into the input.
+        self.mtp_heads = nn.ModuleList(nn.Sequential(RMSNorm(cfg.d_model), nn.Linear(cfg.d_model, cfg.d_model, bias=False))
+                                       for _ in range(max(0, cfg.mtp_depth - 1)))
         self.brain = None
         if cfg.brain:
             from krishna.brain.modules import BrainModules
@@ -218,6 +222,34 @@ class FriendLM(nn.Module):
             loss = (loss * m).sum() / m.sum().clamp(min=1.0)
         out = {"logits": logits, "loss": loss, "kv_cache": new_cache}
         aux = None
+        if len(self.mtp_heads) and (targets is not None or return_hidden):
+            mtp_logits = [self.backbone.lm_head(head(h)) for head in self.mtp_heads]
+            out["mtp_logits"] = mtp_logits
+            if targets is not None:
+                m_all = loss_mask.float() if loss_mask is not None else (targets != -100).float()
+                parts = []
+                for j, lg in enumerate(mtp_logits, start=1):           # head j: target of position t is targets[t+j]
+                    if targets.shape[1] <= j:
+                        continue
+                    tj, mj = targets[:, j:], m_all[:, j:]
+                    lj = F.cross_entropy(lg[:, :-j].float().reshape(-1, lg.size(-1)), tj.reshape(-1),
+                                         reduction="none").view_as(tj)
+                    parts.append((lj * mj).sum() / mj.sum().clamp(min=1.0))
+                if parts:
+                    out["mtp_loss"] = torch.stack(parts).mean()
+                    out["mtp_losses"] = [float(x) for x in parts]
+                    aux = self.cfg.mtp_weight * out["mtp_loss"]
+        moe = [b.ffn.last_aux for b in self.backbone.blocks if getattr(b.ffn, "last_aux", None)]
+        if self.reasoner is not None and getattr(self.reasoner.block.ffn, "last_aux", None):
+            moe.append(self.reasoner.block.ffn.last_aux)
+        if moe:
+            bal = torch.stack([a["balance"] for a in moe]).mean()
+            zl = torch.stack([a["z_loss"] for a in moe]).mean()
+            out["moe"] = {"balance": float(bal), "z_loss": float(zl), "entropy": [a["entropy"] for a in moe],
+                          "dropped_frac": [a["dropped_frac"] for a in moe], "collapsed": any(a["collapsed"] for a in moe),
+                          "utilisation": [a["utilisation"].tolist() for a in moe]}
+            m_aux = self.cfg.moe_balance_weight * bal + self.cfg.moe_zloss_weight * zl
+            aux = m_aux if aux is None else aux + m_aux
         if "stats" in holder:
             st = holder["stats"]
             out["ponder"] = st["ponder"].float().mean()
@@ -226,7 +258,8 @@ class FriendLM(nn.Module):
             out["reason_halts_last"] = [round(float(v), 4) for v in st["halts"][:, 0, -1]]
             out["reason_gate"] = self.reasoner.gate()
             if self.cfg.reason_mode == "act":
-                aux = self.cfg.ponder_weight * out["ponder"]
+                pa = self.cfg.ponder_weight * out["ponder"]
+                aux = pa if aux is None else aux + pa
         if "ancf" in holder:
             st = holder["ancf"]
             out["ancf"] = {"names": self.brain.ancf.names, "alpha_mean": st["alpha_mean"].tolist(),

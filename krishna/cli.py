@@ -221,8 +221,27 @@ def tok_test(text: Optional[str] = None):
 
 # ====================================================================== model
 @model_app.command("info")
-def model_info(batch: int = 16, seq: int = 256):
+def model_info(batch: int = 16, seq: int = 256, detailed: Optional[str] = typer.Option(
+        None, help="preset name: exact per-component params, active params, FLOPs/token, KV-cache size"),
+        set_: Optional[list[str]] = typer.Option(None, "--set", help="override fields for --detailed")):
     """Exact parameter count and estimated training VRAM for every preset."""
+    if detailed:
+        from krishna.model.analysis import report
+        vocab = _tok().vocab_size if C.TOKENIZER_PATH.exists() else C.PRESETS[detailed].vocab_size
+        cfg = C.ModelConfig(**{**C.PRESETS[detailed].to_dict(), "vocab_size": vocab, **_parse_sets(set_)})
+        r = report(cfg, seq)
+        t = Table(title=f"{detailed}: {r['attention']} · {r['complexity']} · ctx {seq}")
+        t.add_column("component")
+        t.add_column("params")
+        for k, v in r["groups"].items():
+            if v:
+                t.add_row(k, f"{v / 1e6:.3f} M")
+        t.add_row("[bold]total[/bold]", f"[bold]{r['total_params'] / 1e6:.3f} M[/bold]")
+        t.add_row("active per token", f"{r['active_params'] / 1e6:.3f} M")
+        t.add_row("forward FLOPs / token", f"{r['flops_per_token_fwd'] / 1e6:.1f} M")
+        t.add_row("KV cache / token", f"{r['kv_cache_bytes_per_token']} B ({r['kv_cache_mb_at_ctx']} MB at ctx {seq})")
+        console.print(t)
+        return
     import torch
     from krishna.model.friendlm import FriendLM
     from krishna.model.transformer import estimate_train_memory_gb
@@ -243,9 +262,25 @@ def model_info(batch: int = 16, seq: int = 256):
 
 
 # ====================================================================== training
-def _cfg(size: str):
+def _parse_sets(sets: list[str] | None) -> dict:
+    """--set key=value (repeatable): typed override of any ModelConfig field, e.g. --set attn_type=mla."""
+    import dataclasses
+    fields = {f.name: f for f in dataclasses.fields(C.ModelConfig)}
+    out = {}
+    for item in sets or []:
+        if "=" not in item:
+            raise typer.BadParameter(f"--set expects key=value, got {item!r}")
+        k, v = item.split("=", 1)
+        if k not in fields:
+            raise typer.BadParameter(f"unknown model field {k!r}; valid: {', '.join(sorted(fields))}")
+        typ = type(getattr(C.ModelConfig(), k))
+        out[k] = (v.lower() in ("1", "true", "yes")) if typ is bool else typ(v)
+    return out
+
+
+def _cfg(size: str, overrides: dict | None = None):
     cfg = C.PRESETS[size]
-    return C.ModelConfig(**{**cfg.to_dict(), "vocab_size": _tok().vocab_size})
+    return C.ModelConfig(**{**cfg.to_dict(), "vocab_size": _tok().vocab_size, **(overrides or {})})
 
 
 @train_app.command("overfit")
@@ -283,7 +318,10 @@ def _train_cfg(steps, batch, accum, lr, seq, grad_ckpt, warmup=None, **extra):
 
 @train_app.command("pretrain")
 def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 6e-4,
-                   seq: int = 256, device: str = "auto", grad_ckpt: bool = False, resume: bool = False):
+                   seq: int = 256, device: str = "auto", grad_ckpt: bool = False, resume: bool = False,
+                   set_: Optional[list[str]] = typer.Option(None, "--set", help="architecture override key=value, "
+                                                            "e.g. --set mtp_depth=4 --set attn_type=mla"),
+                   out: Optional[str] = typer.Option(None, help="checkpoint dir name (default <size>_pretrain)")):
     """Stage 1: causal language modelling on general text, from random weights."""
     from krishna.training.data import PretrainDataset, build_pretrain_bin, pretrain_bin_is_stale
     from krishna.training.trainer import Trainer, set_seed
@@ -296,10 +334,11 @@ def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum
             build_pretrain_bin(tok, split, log)
     tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
     set_seed(tc.seed)
-    model = FriendLM(_cfg(size)).to(dev)
-    log(Panel(f"FriendLM {size} · {model.num_params() / 1e6:.2f} M params · random init · device {dev}",
-              title="Stage 1 · pretraining"))
-    tr = Trainer(model, tc, "pretrain", dev)
+    overrides = _parse_sets(set_)
+    model = FriendLM(_cfg(size, overrides)).to(dev)
+    log(Panel(f"FriendLM {size} · {model.num_params() / 1e6:.2f} M params · random init · device {dev}"
+              + (f"\noverrides {overrides}" if overrides else ""), title="Stage 1 · pretraining"))
+    tr = Trainer(model, tc, "pretrain", dev, out_dir=C.CKPT_DIR / out if out else None)
     if resume and (tr.out_dir / "last.pt").exists():
         tr.resume(tr.out_dir / "last.pt")
         log(f"resumed at step {tr.step}")
@@ -1505,3 +1544,14 @@ def brain_ablation(checkpoint: Optional[Path] = None, size: str = "nano",
                   f"{row['loop_rate']:.0%}", f"{row['peak_vram_gb']}", f"{row['seconds']}")
     log(t)
     log(f"[dim]{r['note']}\n{r['_path']}[/dim]")
+
+
+@train_app.command("mtp")
+def train_mtp(size: str = "nano", depth: int = typer.Option(4, help="predict the next `depth` tokens"),
+              weight: float = typer.Option(0.3, help="lambda_mtp"), steps: int = 2000, batch: int = 16,
+              accum: int = 2, lr: float = 6e-4, seq: int = 256, device: str = "auto", grad_ckpt: bool = False):
+    """Pretraining with multi-token prediction heads -> checkpoints/<size>_pretrain_mtp<depth> (compare against
+    the plain <size>_pretrain run with the SAME steps/batch/seq for an equal-budget comparison)."""
+    train_pretrain(size=size, steps=steps, batch=batch, accum=accum, lr=lr, seq=seq, device=device,
+                   grad_ckpt=grad_ckpt, resume=False, set_=[f"mtp_depth={depth}", f"mtp_weight={weight}"],
+                   out=f"{size}_pretrain_mtp{depth}")

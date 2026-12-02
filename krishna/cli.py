@@ -990,3 +990,205 @@ def brain_evaluate_reasoning(checkpoints: list[Path] = typer.Argument(None, help
     f = outd / f"eval_{time.strftime('%Y%m%d_%H%M%S')}.json"
     f.write_text(_json.dumps(results, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     log(f"[dim]{f}[/dim]")
+
+
+def _gpu_stats() -> dict:
+    import subprocess
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
+                            "power.draw", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+        name, util, used, total, temp, power = [v.strip() for v in q.stdout.strip().split(",")]
+        return {"name": name, "util_%": util, "mem_MB": f"{used}/{total}", "temp_C": temp, "power_W": power}
+    except Exception as e:                      # no NVIDIA driver / not installed
+        return {"error": type(e).__name__}
+
+
+def _module_table(model) -> Table:
+    t = Table(title="Neural modules (actual parameter counts, current gate values)")
+    for c in ("module", "params", "state"):
+        t.add_column(c)
+    rows = [("language backbone (Transformer)", model.backbone, "")]
+    if model.memory is not None:
+        g = model.memory.gate_value() if hasattr(model.memory, "gate_value") else None
+        rows.append((f"memory ({type(model.memory).__name__}, {model.cfg.memory_cell})", model.memory,
+                     f"read gate {g:.4f}" if g is not None else "legacy additive"))
+    if model.reasoner is not None:
+        rows.append((f"reasoner RLRE ({model.cfg.reason_mode}, <= {model.cfg.reason_iters} iters)", model.reasoner,
+                     f"gate {model.reasoner.gate():.4f}"))
+    if model.brain is not None:
+        b = model.brain
+        rows += [("cognitive heads", b.heads, ", ".join(b.heads.SPECS)), ("response planner", b.planner, ""),
+                 ("global workspace", b.workspace, f"{model.cfg.workspace_slots} slots, read gate {b.workspace.gate():.4f}"),
+                 (f"ANCF ({len(b.ancf.names)} modules, top-k {model.cfg.ancf_topk or 'soft'})", b.ancf,
+                  ", ".join(b.ancf.names)),
+                 ("relevance verifier", b.verifier, "")]
+    for name, mod, state in rows:
+        n = sum(p.numel() for p in mod.parameters())
+        t.add_row(name, f"{n / 1e6:.3f}M", state)
+    t.add_row("[bold]total[/bold]", f"[bold]{model.num_params() / 1e6:.3f}M[/bold]", "")
+    return t
+
+
+@brain_app.command("modules")
+def brain_modules(checkpoint: Optional[Path] = None, size: str = "nano"):
+    """Real parameter counts and gate values of every module in a checkpoint."""
+    from krishna.model.friendlm import FriendLM
+    path = checkpoint or _brain_ckpt_any(size)
+    model, extra = FriendLM.load(path, "cpu")
+    log(f"[dim]{path} · stage {extra.get('stage')} · step {extra.get('step')}[/dim]")
+    log(_module_table(model))
+
+
+@brain_app.command("architecture")
+def brain_architecture(size: str = "nano", reason_iters: int = 4, experts: int = 4):
+    """Build the full KNB for a size preset (random init) and print its real module sizes."""
+    from krishna.model.friendlm import FriendLM
+    cfg = C.ModelConfig(**{**_cfg(size).to_dict(), "brain": True, "reason_iters": reason_iters, "n_experts": experts})
+    m = FriendLM(cfg)
+    log(Panel("tokens -> embeddings -> blocks[0..k) -> {memory read | RLRE reasoner | experts} fused by ANCF\n"
+              "      -> workspace read (reply positions) -> blocks[k..L) -> LM head\n"
+              "pass 1: understand (cognitive heads at the reply boundary) -> planner + workspace\n"
+              "pass 2: generate with plan + workspace -> verifier scores candidates -> metacognition decides",
+              title=f"Krishna Neural Brain · {size} · injection layer {m.memory_layer}"))
+    log(_module_table(m))
+
+
+def _brain_ckpt_any(size: str) -> Path:
+    for stage in ("brain", "reason_act", "reason", "memory", "sft", "pretrain"):
+        p = C.CKPT_DIR / f"{size}_{stage}" / "best.pt"
+        if p.exists():
+            return p
+    raise typer.BadParameter(f"no checkpoint for size {size}")
+
+
+@brain_app.command("train")
+def brain_train(size: str = "nano", init: Optional[Path] = None, steps: int = 2000, batch: int = 16, accum: int = 1,
+                lr: float = 1e-3, seq: int = 384, device: str = "auto",
+                reason_iters: int = typer.Option(2, help="add the RLRE reasoner as an ANCF module (0 = none)"),
+                experts: int = 4, topk: int = typer.Option(0, help="0 = soft routing; k = sparse top-k"),
+                train_backbone: bool = typer.Option(False, help="joint optimisation (after a frozen run)"),
+                tasks: Optional[str] = None, w_head: float = 0.2, w_route: float = 0.05, w_ver: float = 0.2,
+                w_emo: float = 0.2):
+    """Train KNB modules (heads, planner, workspace, ANCF, verifier, reasoner) on a validated LM."""
+    from krishna.brain.train import train_brain
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.trainer import set_seed
+    tok, dev = _tok(), _device(device)
+    init = init or next((p for p in (C.CKPT_DIR / f"{size}_memory" / "best.pt", C.CKPT_DIR / f"{size}_sft" / "best.pt")
+                         if p.exists()), None)
+    if init is None or not Path(init).exists():
+        raise typer.BadParameter("train and validate the language model first (sft / memory checkpoint)")
+    over = {"brain": True, "n_experts": experts, "ancf_topk": topk}
+    if reason_iters:
+        over.update(reason_iters=reason_iters, reason_mode="act")
+    model, extra = FriendLM.load(init, dev, overrides=over)
+    fp = extra.get("tokenizer_fp")
+    if fp and tok.fingerprint and fp != tok.fingerprint:
+        raise typer.BadParameter(f"{init} was trained with a different tokenizer")
+    log(_module_table(model))
+    tc = _train_cfg(steps, batch, accum, lr, seq, False)
+    set_seed(tc.seed)
+    res = train_brain(model, tok, tc, dev, C.CKPT_DIR / f"{size}_brain", log=log, train_backbone=train_backbone,
+                      w_head=w_head, w_route=w_route, w_ver=w_ver, w_emo=w_emo,
+                      tasks=tasks.split(",") if tasks else None)
+    log(f"done: {res} -> {C.CKPT_DIR / f'{size}_brain' / 'best.pt'}")
+
+
+def _cognition_panel(c: dict) -> Panel:
+    if not c:
+        return Panel("(plain language model: no brain modules in this checkpoint)", title="cognition")
+    lines = [f"intent {c['intent']}   emotion {c['emotion']}",
+             f"plan: act [bold]{c['planned_act']}[/bold] {c['act_probs']} · length {c['length']} · "
+             f"follow-up p={c['follow_up_prob']} · clarify p={c['clarify_prob']}",
+             f"complexity {c['complexity']} -> {c['candidates']} candidate(s) · decision [bold]{c['decision']}[/bold] "
+             f"· verifier p={c['verifier_prob']}",
+             f"ANCF {c['ancf']}",
+             f"gates: workspace {c['workspace_gate']} · memory {c['memory_gate']} · reasoner {c['reasoner_gate']} "
+             f"· reasoning depth {c['reason_depth']}",
+             f"understand {c['understand_ms']} ms · total {c['total_ms']} ms" + (f" · VRAM {c['vram_gb']} GB" if "vram_gb" in c else "")]
+    return Panel("\n".join(lines), title="cognition (measured)", border_style="magenta")
+
+
+@brain_app.command("chat")
+def brain_chat(checkpoint: Optional[Path] = None, size: str = "nano", offline: bool = True, temperature: float = 0.8,
+               max_tokens: int = 160):
+    """Chat through the full brain runtime, showing the measured cognition panel after every reply."""
+    from rich.markup import escape
+    from krishna.engine import KrishnaEngine
+    from krishna.inference.generate import GenConfig
+    path = checkpoint or _brain_ckpt_any(size)
+    eng = KrishnaEngine(path, online=not offline, gen=GenConfig(max_new_tokens=max_tokens, temperature=temperature))
+    if eng.load_error:
+        log(f"[red]{eng.load_error}[/red]")
+        raise typer.Exit(1)
+    log(Panel(f"{path}\nbrain modules: {'yes' if getattr(eng.model, 'brain', None) is not None else 'no'} · "
+              f"web {'on' if eng.online else 'off'}", title="Krishna Neural Brain · chat", subtitle="/quit"))
+    while True:
+        try:
+            q = console.input("[bold green]you ›[/bold green] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not q:
+            continue
+        if q in ("/quit", "/exit"):
+            break
+        try:
+            r = eng.respond(q)
+        except Exception as e:
+            log(f"[red]error:[/red] {escape(f'{type(e).__name__}: {e}')}")
+            continue
+        console.print("[bold blue]krishna ›[/bold blue] ", end="")
+        console.print(r.text, markup=False, highlight=False)
+        if r.source not in ("model", "model_regenerated"):
+            log(f"  [yellow]reply source: {r.source}[/yellow]")
+        log(_cognition_panel(r.cognition))
+
+
+@brain_app.command("dashboard")
+def brain_dashboard(once: bool = typer.Option(False, help="print once instead of live refresh"), runs: int = 3):
+    """Live dashboard: GPU telemetry (nvidia-smi) and the latest logged training metrics (SQLite)."""
+    import time
+    from rich.live import Live
+    from rich.console import Group
+    from krishna import tracking
+
+    def render():
+        g = _gpu_stats()
+        gt = Table(title="GPU (nvidia-smi)")
+        for k in g:
+            gt.add_column(k)
+        gt.add_row(*[str(v) for v in g.values()])
+        parts = [gt]
+        with tracking.db() as c:
+            rows = c.execute("SELECT id, stage, model, status, started FROM runs ORDER BY id DESC LIMIT ?", (runs,)).fetchall()
+            for rid, stage, model_name, status, started in rows:
+                t = Table(title=f"run {rid} · {stage} · {model_name} · {status} · started "
+                                f"{time.strftime('%H:%M', time.localtime(started))}")
+                t.add_column("metric")
+                t.add_column("step")
+                t.add_column("latest")
+                for name, step, value in c.execute(
+                        "SELECT m.name, m.step, m.value FROM metrics m JOIN (SELECT name, MAX(step) s FROM metrics "
+                        "WHERE run_id=? GROUP BY name) x ON m.name=x.name AND m.step=x.s WHERE m.run_id=? "
+                        "ORDER BY m.name", (rid, rid)).fetchall()[:40]:
+                    t.add_row(name, str(step), f"{value:.4g}")
+                parts.append(t)
+        return Group(*parts)
+
+    if once:
+        log(render())
+        return
+    with Live(render(), refresh_per_second=0.5) as live:
+        try:
+            while True:
+                time.sleep(2)
+                live.update(render())
+        except KeyboardInterrupt:
+            pass
+
+
+@brain_app.command("doctor")
+def brain_doctor(size: Optional[str] = None, device: str = "auto"):
+    """GPU check + Stage-0 diagnostics (same as `friendlm diagnose`)."""
+    log(_gpu_stats())
+    diagnose(size=size, device=device, data=True, samples=200)

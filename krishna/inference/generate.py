@@ -88,7 +88,8 @@ class StreamDecoder:
 
 @torch.no_grad()
 def generate(model: FriendLM, prompt_ids: list[int], stop_ids: set[int], g: GenConfig,
-             task_id: int | None = None, mem_state=None, on_token=None, banned_ids: set[int] | None = None):
+             task_id: int | None = None, mem_state=None, on_token=None, banned_ids: set[int] | None = None,
+             cond: dict | None = None):
     """Returns (new_ids, stats). on_token(id) is called per token for streaming."""
     model.eval()
     device = next(model.parameters()).device
@@ -99,7 +100,7 @@ def generate(model: FriendLM, prompt_ids: list[int], stop_ids: set[int], g: GenC
     cache = model.empty_cache()
     t0 = time.perf_counter()
     x = torch.tensor(prompt_ids, device=device)[None]
-    out = model(x, task_ids=tid, mem_state=mem_state, kv_cache=cache, start_pos=0)
+    out = model(x, task_ids=tid, mem_state=mem_state, kv_cache=cache, start_pos=0, cond=cond)
     # reasoning engine: the prompt runs all iterations; the reply uses the depth the prompt needed
     depth = math.ceil(out["reason_ponder_last"]) if "reason_ponder_last" in out else None
     ttft = None
@@ -122,7 +123,7 @@ def generate(model: FriendLM, prompt_ids: list[int], stop_ids: set[int], g: GenC
         if pos >= max_ctx * 2 - 1:
             break
         out = model(torch.tensor([[nxt]], device=device), task_ids=tid, mem_state=mem_state,
-                    kv_cache=out["kv_cache"], start_pos=pos, reason_depth=depth)
+                    kv_cache=out["kv_cache"], start_pos=pos, reason_depth=depth, cond=cond)
         pos += 1
     dt = time.perf_counter() - t0
     stats = {"ttft_s": ttft or dt, "total_s": dt, "tokens": len(new), "tok_per_s": len(new) / max(dt, 1e-6)}

@@ -578,6 +578,9 @@ class ChatDataset(Dataset):
         return ids[:L], mask[:L]
 
     def __getitem__(self, i):
+        return self.item_with_record(i)[0]
+
+    def item_with_record(self, i) -> tuple[dict, dict]:
         r = self.read(i)
         task = r.get("task", "friendly")
         ids, mask = self.encode_fit(r)
@@ -596,7 +599,7 @@ class ChatDataset(Dataset):
         t = torch.tensor(ids)
         m = torch.tensor(mask[1:])
         return {"input_ids": t[:-1], "targets": t[1:], "loss_mask": m,
-                "task_id": TASK_INDEX.get(task, -1) if self.use_task_tokens else -1}
+                "task_id": TASK_INDEX.get(task, -1) if self.use_task_tokens else -1}, r
 
 
 def collate(batch):

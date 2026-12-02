@@ -59,6 +59,16 @@ class ModelConfig:
     reason_min_iters: int = 1
     reason_mode: str = "act"     # act: learned halting (adaptive depth) | fixed: always reason_iters
     ponder_weight: float = 0.01  # lambda for the ACT ponder cost N+R in the training loss
+    # Krishna Neural Brain modules (krishna/brain/modules.py). False = plain language model.
+    brain: bool = False
+    n_experts: int = 4               # ANCF SwiGLU experts (plus the memory and reasoner modules)
+    ancf_topk: int = 0               # 0 = soft routing (initial training), k > 0 = sparse top-k
+    ancf_cost_lambda: float = 0.1    # lambda in s_i = w_i.h + b_i - lambda c_i
+    ancf_balance_weight: float = 0.01
+    ancf_cost_weight: float = 0.01
+    workspace_slots: int = 4
+    workspace_iters: int = 2
+    verifier_dim: int = 128
 
     def to_dict(self) -> dict:
         return asdict(self)

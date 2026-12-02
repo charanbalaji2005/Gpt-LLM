@@ -140,6 +140,10 @@ class FriendLM(nn.Module):
         if cfg.reason_iters > 0:
             from krishna.brain.reasoning import RecurrentReasoner
             self.reasoner = RecurrentReasoner(cfg)
+        self.brain = None
+        if cfg.brain:
+            from krishna.brain.modules import BrainModules
+            self.brain = BrainModules(cfg)
 
     def empty_cache(self) -> list:
         """KV cache for generation: one entry per backbone block + one per reasoning iteration."""
@@ -151,9 +155,20 @@ class FriendLM(nn.Module):
         return self.cfg.n_layers // 2
 
     def forward(self, idx, targets=None, loss_mask=None, task_ids=None, mem_state=None,
-                kv_cache=None, start_pos: int = 0, return_hidden: bool = False, reason_depth: int | None = None):
+                kv_cache=None, start_pos: int = 0, return_hidden: bool = False, reason_depth: int | None = None,
+                cond: dict | None = None):
+        """cond (brain only): {"boundary": (B,) first reply position, "plan": (B,D), "workspace": (B,K,D)}.
+        Plan and workspace act ONLY on positions >= boundary (the reply), so prompt tokens never see
+        information derived from later prompt positions: causality is preserved."""
         x = self.backbone.embed(idx, task_ids)
+        T = idx.shape[1]
         L = self.cfg.n_layers
+        pos_mask = None
+        if cond is not None and self.brain is not None:
+            pos = torch.arange(start_pos, start_pos + T, device=idx.device)[None]
+            pos_mask = pos >= cond["boundary"].to(idx.device)[:, None]
+            if cond.get("plan") is not None:
+                x = x + cond["plan"].to(x.dtype)[:, None, :] * pos_mask.unsqueeze(-1).to(x.dtype)
         bb_cache = kv_cache[:L] if kv_cache is not None else None
         rs_cache = None
         if kv_cache is not None and self.reasoner is not None:
@@ -165,18 +180,29 @@ class FriendLM(nn.Module):
             else:
                 mem_read = lambda h: self.memory.read(h, mem_state)  # noqa: E731
         holder: dict = {}
-        inject = None
+        reason_fn = None
         if self.reasoner is not None:
-            T = idx.shape[1]
             cos = self.backbone.rope_cos[start_pos:start_pos + T]
             sin = self.backbone.rope_sin[start_pos:start_pos + T]
 
-            def inject_fn(h):
-                if mem_read is not None:
-                    h = mem_read(h)
+            def reason_fn(h):
                 y, nc, st = self.reasoner(h, cos, sin, task_ids, rs_cache, mem_read, reason_depth)
                 holder["cache"], holder["stats"] = nc, st
                 return y
+        inject = None
+        if self.brain is not None:
+            def inject_fn(h):
+                h, st = self.brain.ancf(h, mem_read, reason_fn, keep=("reasoner",) if kv_cache is not None else ())
+                holder["ancf"] = st
+                if cond is not None and cond.get("workspace") is not None:
+                    h = self.brain.workspace.read(h, cond["workspace"], pos_mask)
+                return h
+            inject = (self.memory_layer, inject_fn)
+        elif reason_fn is not None:
+            def inject_fn(h):
+                if mem_read is not None:
+                    h = mem_read(h)
+                return reason_fn(h)
             inject = (self.memory_layer, inject_fn)
         elif mem_read is not None:
             inject = (self.memory_layer, mem_read)
@@ -191,6 +217,7 @@ class FriendLM(nn.Module):
             m = loss_mask.float() if loss_mask is not None else (targets != -100).float()
             loss = (loss * m).sum() / m.sum().clamp(min=1.0)
         out = {"logits": logits, "loss": loss, "kv_cache": new_cache}
+        aux = None
         if "stats" in holder:
             st = holder["stats"]
             out["ponder"] = st["ponder"].float().mean()
@@ -198,10 +225,55 @@ class FriendLM(nn.Module):
             out["reason_ponder_last"] = float(st["ponder"][:, -1].float().max())
             out["reason_halts_last"] = [round(float(v), 4) for v in st["halts"][:, 0, -1]]
             out["reason_gate"] = self.reasoner.gate()
-            out["aux_loss"] = self.cfg.ponder_weight * out["ponder"] if self.cfg.reason_mode == "act" else None
+            if self.cfg.reason_mode == "act":
+                aux = self.cfg.ponder_weight * out["ponder"]
+        if "ancf" in holder:
+            st = holder["ancf"]
+            out["ancf"] = {"names": self.brain.ancf.names, "alpha_mean": st["alpha_mean"].tolist(),
+                           "top1_frac": st["top1_frac"].tolist()}
+            out["ancf_probs"] = st["probs"]
+            a2 = self.cfg.ancf_balance_weight * st["balance_loss"] + self.cfg.ancf_cost_weight * st["cost_loss"]
+            out["ancf_balance_loss"], out["ancf_cost_loss"] = st["balance_loss"], st["cost_loss"]
+            aux = a2 if aux is None else aux + a2
+        out["aux_loss"] = aux
         if return_hidden:
             out["hidden"] = h
         return out
+
+    # ------------------------------------------------------------ cognition (brain)
+    def reply_boundary(self, idx: torch.Tensor, assistant_id: int, task_token_ids: set[int]) -> torch.Tensor:
+        """First reply-conditioned position per row: the token after the LAST <ASSISTANT> (its <TASK> token if
+        present, i.e. the position that predicts the first reply token)."""
+        B, T = idx.shape
+        out = torch.full((B,), T - 1, dtype=torch.long, device=idx.device)
+        for b in range(B):
+            hits = (idx[b] == assistant_id).nonzero().flatten()
+            if len(hits):
+                p = int(hits[-1])
+                if p + 1 < T and int(idx[b, p + 1]) in task_token_ids:
+                    p += 1
+                out[b] = p
+        return out
+
+    def understand(self, idx, boundary, task_ids=None, mem_state=None):
+        """Pass 1 (no plan/workspace): the backbone's state at the boundary = what the model has understood."""
+        o = self.forward(idx, task_ids=task_ids, mem_state=mem_state, return_hidden=True)
+        h_c = o["hidden"][torch.arange(idx.shape[0], device=idx.device), boundary.clamp(max=idx.shape[1] - 1)]
+        return h_c, self.brain.heads(h_c), o
+
+    def make_cond(self, h_c, logits, boundary, mem_state=None, gold: dict | None = None) -> dict:
+        plan = self.brain.planner(logits, gold)
+        slots = None
+        if mem_state is not None and isinstance(self.memory, RecurrentMemory):
+            slots = self.memory.slots(mem_state)
+        S, Cf = self.brain.sources(h_c, logits, plan, slots)
+        return {"boundary": boundary, "plan": plan, "workspace": self.brain.workspace.build(S, Cf)}
+
+    def reply_representation(self, reply_ids: torch.Tensor, pad_id: int) -> torch.Tensor:
+        """Reply encoded ALONE (no context) and mean-pooled: the verifier's reply side."""
+        o = self.forward(reply_ids, return_hidden=True)
+        m = (reply_ids != pad_id).float().unsqueeze(-1)
+        return (o["hidden"].float() * m).sum(1) / m.sum(1).clamp(min=1.0)
 
     # ------------------------------------------------------------ persistence
     def save(self, path: Path, extra: dict | None = None):
@@ -229,7 +301,7 @@ class FriendLM(nn.Module):
         conf.update(overrides or {})
         model = cls(ModelConfig(**conf))
         missing, unexpected = model.load_state_dict(ck["model"], strict=False)
-        bad_missing = [k for k in missing if not k.startswith("reasoner.")]
+        bad_missing = [k for k in missing if not k.startswith(("reasoner.", "brain."))]
         if bad_missing or unexpected:
             raise RuntimeError(f"checkpoint/model mismatch: missing {bad_missing[:5]}, unexpected {unexpected[:5]}")
         return model.to(device), ck.get("extra", {})

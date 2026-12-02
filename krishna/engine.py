@@ -40,7 +40,7 @@ from krishna.router.ahmrr import AHMRRController
 from krishna.router.router import Router
 from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
 
-STAGE_PREFERENCE = ("memory", "personality", "sft", "pretrain")
+STAGE_PREFERENCE = ("brain", "memory", "personality", "sft", "pretrain")
 
 
 @dataclass
@@ -59,6 +59,7 @@ class Response:
     raw_model_text: str = ""            # FriendLM's own first reply, BEFORE grounding/verification
     source: str = "model"               # model | model_regenerated | tool_grounded | transcript | identity_fallback | abstain
     verification: dict = field(default_factory=dict)
+    cognition: dict = field(default_factory=dict)     # brain checkpoints: measured understanding/plan/routing
 
 
 def find_checkpoint(size: str | None = None) -> Path | None:
@@ -258,6 +259,7 @@ class KrishnaEngine:
             will_check = (math_out is not None and math_out.verified) or flags.get("identity") or wants_code
             stream = None if (self.grounding and will_check) else on_token
             resp.text, resp.gen_stats = self._generate(query, task, context, memory_txt, stream)
+            resp.cognition = resp.gen_stats.pop("cognition", {})
             resp.raw_model_text = resp.text
             resp.gen_stats["streamed"] = stream is not None
             if "code" in d.components or wants_code:
@@ -344,6 +346,18 @@ class KrishnaEngine:
                 piece = sd.push(i)
                 if piece:
                     on_token(piece)
+        if getattr(self.model, "brain", None) is not None:      # understand -> plan -> generate -> verify
+            from krishna.brain.runtime import BrainRuntime
+            turn = BrainRuntime(self.model, self.tok).respond(ids, task, g, TASK_INDEX.get(task), self.lstm_state,
+                                                                banned, cb)
+            if on_token and len(turn.candidates) > 1:
+                on_token(turn.text)                               # several candidates: show the selected one
+            elif on_token:
+                tail = sd.flush()
+                if tail:
+                    on_token(tail)
+            return turn.text, {"tokens": len(self.tok.encode(turn.text)), "cognition": turn.cognition,
+                               "candidates": turn.candidates, "streamed_by_brain": on_token is not None}
         out, stats = generate(self.model, ids, stop, g, TASK_INDEX.get(task), self.lstm_state, cb, banned)
         if on_token:
             tail = sd.flush()

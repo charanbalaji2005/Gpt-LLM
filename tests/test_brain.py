@@ -230,3 +230,28 @@ def test_runtime_returns_measured_cognition(tmp_path):
         assert k in c, k
     assert abs(sum(c["ancf"].values()) - 1.0) < 1e-2          # routing weights are a distribution
     assert 0.0 <= c["verifier_prob"] <= 1.0
+
+
+def test_ablation_switches_restore_and_change_behaviour():
+    from krishna.evaluation.ablation_knb import CONFIGS, configured
+    torch.manual_seed(0)
+    m = FriendLM(_cfg()).eval()
+    _open(m)
+    x = _batch()
+    with torch.no_grad():
+        b = m.reply_boundary(x, ASSISTANT, TASK_TOKS)
+        h_c, lg, _ = m.understand(x, b)
+        full = m(x, cond=m.make_cond(h_c, lg, b))["logits"]
+        with configured(m, CONFIGS["B0"]) as m0:
+            assert m0.brain is None and m0.reasoner is None
+            b0 = m0(x)["logits"]
+        with configured(m, CONFIGS["B3"]) as m3:
+            assert m3.brain.ancf.override == "uniform" and not m3.brain.use_plan
+            c3 = m3.make_cond(*m3.understand(x, b)[:2], b)
+            assert c3["plan"] is None and c3["workspace"] is None
+        with configured(m, CONFIGS["B4"]) as m4:
+            a, _ = m4.brain.ancf.route(torch.randn(1, 3, 64), torch.ones(6, dtype=torch.bool))
+            assert torch.all(a[..., 1] == 1)                         # everything to the reasoner
+        assert m.brain is not None and m.reasoner is not None and m.brain.ancf.override is None   # restored
+        again = m(x, cond=m.make_cond(h_c, lg, b))["logits"]
+    assert torch.allclose(full, again) and not torch.allclose(full, b0)

@@ -150,9 +150,21 @@ class ANCF(nn.Module):
         cost = [0.15, reason_cost] + [0.25] * cfg.n_experts
         self.register_buffer("cost", torch.tensor(cost) / max(cost), persistent=False)
         self.lam, self.topk = cfg.ancf_cost_lambda, cfg.ancf_topk
+        # ablation control (inference only): None = learned routing | "uniform" | ("fixed", module index)
+        self.override = None
 
     def route(self, h: torch.Tensor, available: torch.Tensor):
         """h (B,T,D), available (N,) bool -> alpha (B,T,N), probs (B,T,N)."""
+        if self.override is not None:
+            N = len(self.names)
+            if self.override == "uniform":
+                w = available.float()
+            else:
+                w = torch.zeros(N, device=h.device)
+                idx = self.override[1]
+                w[idx if bool(available[idx]) else int(available.float().argmax())] = 1.0
+            p = (w / w.sum()).expand(*h.shape[:2], N)
+            return p, p
         s = self.router(self.norm(h).float()) - self.lam * self.cost
         s = s.masked_fill(~available, float("-inf"))
         p = torch.softmax(s, -1)
@@ -229,6 +241,7 @@ class BrainModules(nn.Module):
         self.ancf = ANCF(cfg)
         self.verifier = RelevanceVerifier(d, cfg.verifier_dim)
         self.u_proj = nn.Linear(d, d, bias=False)                # understanding -> workspace source
+        self.use_plan, self.use_workspace = True, True           # ablation switches (inference)
         self.emo_table = nn.Parameter(torch.randn(len(L.EMOTIONS), d) * 0.02)
 
     def sources(self, h_c, logits, plan, mem_slots=None):

@@ -266,8 +266,11 @@ class FriendLM(nn.Module):
         slots = None
         if mem_state is not None and isinstance(self.memory, RecurrentMemory):
             slots = self.memory.slots(mem_state)
-        S, Cf = self.brain.sources(h_c, logits, plan, slots)
-        return {"boundary": boundary, "plan": plan, "workspace": self.brain.workspace.build(S, Cf)}
+        ws = None
+        if self.brain.use_workspace:
+            S, Cf = self.brain.sources(h_c, logits, plan, slots)
+            ws = self.brain.workspace.build(S, Cf)
+        return {"boundary": boundary, "plan": plan if self.brain.use_plan else None, "workspace": ws}
 
     def reply_representation(self, reply_ids: torch.Tensor, pad_id: int) -> torch.Tensor:
         """Reply encoded ALONE (no context) and mean-pooled: the verifier's reply side."""

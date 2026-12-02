@@ -1396,3 +1396,27 @@ def terminal_benchmark(n: int = 200):
         T.call(name)
         t.add_row(f"tool {name}", f"{(time.perf_counter() - t0) * 1000:.0f}")
     log(t)
+
+
+@brain_app.command("ablation")
+def brain_ablation(checkpoint: Optional[Path] = None, size: str = "nano",
+                   configs: Optional[str] = typer.Option(None, help="comma list, e.g. B0,B1,B7 (default: all)"),
+                   ranking_n: int = 150, samples: int = 2, device: str = "auto"):
+    """B0-B7 component ablation of a brain checkpoint (inference-time; see the report note)."""
+    from krishna.evaluation.ablation_knb import CONFIGS, run
+    path = checkpoint or _brain_ckpt_any(size)
+    r = run(path, configs.split(",") if configs else None, ranking_n, samples, device, log=log)
+    cats = ["greeting", "casual", "multi_turn", "context_dependent", "emotional", "ambiguous", "knowledge",
+            "memory_recall"]
+    t = Table(title=f"KNB ablation · {path}")
+    for c in ["config", "description", "rank@1"] + cats + ["loops", "VRAM GB", "s"]:
+        t.add_column(c)
+    for name, row in r["rows"].items():
+        if "skipped" in row:
+            t.add_row(name, row["desc"], f"[dim]{row['skipped']}[/dim]", *[""] * (len(cats) + 3))
+            continue
+        cp = row["category_pass"]
+        t.add_row(name, row["desc"], f"{row['ranking_acc']}", *[f"{cp.get(c, 0):.0%}" for c in cats],
+                  f"{row['loop_rate']:.0%}", f"{row['peak_vram_gb']}", f"{row['seconds']}")
+    log(t)
+    log(f"[dim]{r['note']}\n{r['_path']}[/dim]")

@@ -76,8 +76,28 @@ def _messages(item: dict) -> list[dict]:
 
 
 @torch.no_grad()
+def history_state(model, tok, history: list, task: str = "friendly"):
+    """LSTM state after the fixed history turns, computed exactly like the engine (_update_lstm)."""
+    from krishna.training.data import TASK_INDEX, fit_chat
+    if model.memory is None or not history:
+        return None
+    dev = next(model.parameters()).device
+    st = model.memory.init_state(1, dev)
+    tid = torch.tensor([TASK_INDEX.get(task, 0)], device=dev)
+    for u, a in history:
+        ids, _ = fit_chat(tok, [{"role": "user", "content": u}, {"role": "assistant", "content": a}], task, None,
+                          model.cfg.max_seq_len - 1)
+        x = torch.tensor(ids[:-1], device=dev)[None]
+        o = model(x, task_ids=tid, mem_state=st, return_hidden=True)
+        st = model.memory.update(o["hidden"].float(), torch.ones_like(x, dtype=torch.bool), st)
+    return st
+
+
+@torch.no_grad()
 def run_suite(model, tok, suite: str = "conversation_v1", samples: int = 3, temperature: float = 0.7,
-              task: str = "friendly", max_new_tokens: int = 64) -> dict:
+              task: str = "friendly", max_new_tokens: int = 64, brain: bool = False, memory: bool = False) -> dict:
+    """brain=True: generate through the brain runtime (understand -> plan -> generate) with ONE candidate, so
+    configurations differ only in the components, not in reranking budget. memory=True: LSTM state from history."""
     from krishna.evaluation.diagnostics import find_artifacts
     from krishna.inference.generate import GenConfig, generate
     from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
@@ -95,10 +115,16 @@ def run_suite(model, tok, suite: str = "conversation_v1", samples: int = 3, temp
         logits = model(torch.tensor(ids, device=dev)[None], task_ids=tid)["logits"][0, -1].float()
         p_stop.append(float(torch.softmax(logits, -1)[list(stop)].sum()))
         replies = []
+        mem = history_state(model, tok, item.get("history", []), task) if memory else None
         for s in range(samples):
             g = GenConfig(max_new_tokens=max_new_tokens, temperature=temperature if s else 0.0, seed=1000 + s)
-            new, _ = generate(model, ids, stop, g, TASK_INDEX[task], None, None, banned)
-            text = tok.decode(new).strip()
+            if brain and getattr(model, "brain", None) is not None:
+                from krishna.brain.runtime import BrainRuntime, MetaPolicy
+                text = BrainRuntime(model, tok, MetaPolicy(candidates=(1, 1, 1))).respond(
+                    ids, task, g, TASK_INDEX[task], mem, banned).text
+            else:
+                new, _ = generate(model, ids, stop, g, TASK_INDEX[task], mem, None, banned)
+                text = tok.decode(new).strip()
             ok_rubric = all(_check(text, c) for c in item["checks"])
             arts = find_artifacts(text, ("speaker_prefix",))
             loop = _loop(text)
@@ -124,7 +150,8 @@ def run_suite(model, tok, suite: str = "conversation_v1", samples: int = 3, temp
 
 
 @torch.no_grad()
-def _reply_logprob(model, tok, msgs: list[dict], reply: str, task: str, seq_len: int) -> float:
+def _reply_logprob(model, tok, msgs: list[dict], reply: str, task: str, seq_len: int, brain: bool = False) -> float:
+    from krishna.config import TASK_TO_TOKEN
     from krishna.training.data import TASK_INDEX, fit_chat
     dev = next(model.parameters()).device
     ids, mask = fit_chat(tok, msgs + [{"role": "assistant", "content": reply}], task, None, seq_len)
@@ -133,15 +160,21 @@ def _reply_logprob(model, tok, msgs: list[dict], reply: str, task: str, seq_len:
     x = torch.tensor(ids[:-1], device=dev)[None]
     y = torch.tensor(ids[1:], device=dev)[None]
     m = torch.tensor(mask[1:], device=dev, dtype=torch.float)[None]
-    logp = torch.log_softmax(model(x, task_ids=torch.tensor([TASK_INDEX.get(task, 0)], device=dev))["logits"]
-                             .float(), -1)
+    tid = torch.tensor([TASK_INDEX.get(task, 0)], device=dev)
+    cond = None
+    if brain and getattr(model, "brain", None) is not None:
+        S = tok.special
+        bnd = model.reply_boundary(x, S["<ASSISTANT>"], {S[t] for t in TASK_TO_TOKEN.values()})
+        h_c, lg, _ = model.understand(x, bnd, tid)                 # h_c depends only on positions <= boundary
+        cond = model.make_cond(h_c, lg, bnd)
+    logp = torch.log_softmax(model(x, task_ids=tid, cond=cond)["logits"].float(), -1)
     tok_lp = logp.gather(-1, y[..., None])[..., 0]
     return float((tok_lp * m).sum())
 
 
 @torch.no_grad()
 def ranking_accuracy(model, tok, task: str = "friendly", split: str = "test", n: int = 200, k: int = 10,
-                     seq_len: int = 256, seed: int = 0) -> dict:
+                     seq_len: int = 256, seed: int = 0, brain: bool = False) -> dict:
     p = PROCESSED_DIR / split / f"chat_{task}.jsonl"
     if not p.exists():
         return {"error": f"{p} missing"}
@@ -171,8 +204,8 @@ def ranking_accuracy(model, tok, task: str = "friendly", split: str = "test", n:
         scores = []
         for c in cands:
             if c not in null_cache:
-                null_cache[c] = _reply_logprob(model, tok, null_ctx, c, task, seq_len)
-            scores.append(_reply_logprob(model, tok, ctx, c, task, seq_len) - null_cache[c])
+                null_cache[c] = _reply_logprob(model, tok, null_ctx, c, task, seq_len, brain)
+            scores.append(_reply_logprob(model, tok, ctx, c, task, seq_len, brain) - null_cache[c])
         if scores[0] == float("-inf"):
             continue
         rank = 1 + sum(s > scores[0] for s in scores[1:])

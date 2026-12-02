@@ -123,3 +123,26 @@ def test_mtp_and_moe_default_off_keep_baseline_identical():
     a = FriendLM(_cfg())
     assert len(a.mtp_heads) == 0 and all(type(b.ffn).__name__ == "SwiGLU" for b in a.backbone.blocks)
     assert a(torch.randint(0, 200, (1, 8)), targets=torch.randint(0, 200, (1, 8)))["aux_loss"] is None
+
+
+@pytest.mark.parametrize("every", [1, 2])
+def test_ssm_pure_and_hybrid(every):
+    torch.manual_seed(0)
+    m = FriendLM(_cfg(ssm_every=every, n_layers=2)).eval()
+    assert sum(type(b.attn).__name__ == "SelectiveSSM" for b in m.backbone.blocks) == (2 if every == 1 else 1)
+    x = torch.randint(0, 200, (2, 20))
+    with torch.no_grad():
+        full = m(x)["logits"]
+        x2 = x.clone()
+        x2[:, 12:] = (x2[:, 12:] + 5) % 200
+        assert torch.allclose(full[:, :12], m(x2)["logits"][:, :12], atol=1e-5)          # causal
+        o = m(x[:, :7], kv_cache=m.empty_cache(), start_pos=0)
+        outs = [o["logits"]]
+        for p in range(7, 20):
+            o = m(x[:, p:p + 1], kv_cache=o["kv_cache"], start_pos=p)
+            outs.append(o["logits"])
+    assert torch.allclose(torch.cat(outs, 1), full, atol=1e-4)                           # recurrent state == scan
+    loss = m.train()(x, targets=x)["loss"]
+    loss.backward()
+    ssm = next(b.attn for b in m.backbone.blocks if type(b.attn).__name__ == "SelectiveSSM")
+    assert ssm.A_log.grad is not None and ssm.A_log.grad.abs().sum() > 0

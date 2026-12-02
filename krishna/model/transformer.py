@@ -141,6 +141,61 @@ class Attention(nn.Module):
         return self.wo(y.transpose(1, 2).reshape(B, T, -1)), new_cache
 
 
+class SelectiveSSM(nn.Module):
+    """Selective state-space mixer (Mamba-inspired; Gu & Dao 2023), an OPTIONAL replacement for attention.
+
+        x, z = split(W_in u);  x = SiLU(causal depthwise conv(x))
+        dt = softplus(W_dt (W_x x)_dt);  B, C = (W_x x)_B, (W_x x)_C          (input-dependent = "selective")
+        h_t = exp(dt_t * A) * h_{t-1} + dt_t * B_t * x_t ;  y_t = C_t . h_t + D * x_t
+        out = W_out (y * SiLU(z))
+    A = -exp(A_log) is diagonal (d_inner x d_state). The scan is sequential (a reference implementation, no fused
+    kernel: correct but slower than attention at short lengths). Generation cache = (conv window, state h): O(1)
+    memory per token instead of a growing KV cache."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        d = cfg.d_model
+        self.d_inner, self.d_state, self.k = cfg.ssm_expand * d, cfg.ssm_state, cfg.ssm_conv
+        self.dt_rank = max(1, d // 16)
+        self.in_proj = nn.Linear(d, 2 * self.d_inner, bias=False)
+        self.conv = nn.Conv1d(self.d_inner, self.d_inner, self.k, groups=self.d_inner, bias=True)
+        self.x_proj = nn.Linear(self.d_inner, self.dt_rank + 2 * self.d_state, bias=False)
+        self.dt_proj = nn.Linear(self.dt_rank, self.d_inner, bias=True)
+        A = torch.arange(1, self.d_state + 1, dtype=torch.float).repeat(self.d_inner, 1)
+        self.A_log = nn.Parameter(torch.log(A))
+        self.D = nn.Parameter(torch.ones(self.d_inner))
+        self.out_proj = nn.Linear(self.d_inner, d, bias=False)
+        with torch.no_grad():                                   # dt initialised in [1e-3, 1e-1] (log-uniform)
+            dt = torch.exp(torch.rand(self.d_inner) * (math.log(0.1) - math.log(1e-3)) + math.log(1e-3))
+            self.dt_proj.bias.copy_(dt + torch.log(-torch.expm1(-dt)))
+
+    def forward(self, u, cos=None, sin=None, cache=None, rope_all=None):
+        B, T, _ = u.shape
+        x, z = self.in_proj(u).chunk(2, dim=-1)
+        xt = x.transpose(1, 2)                                  # (B, d_inner, T)
+        prev = cache[0] if (cache is not None and cache[0] is not None) else \
+            torch.zeros(B, self.d_inner, self.k - 1, device=u.device, dtype=xt.dtype)
+        xc = torch.cat([prev.to(xt.dtype), xt], dim=-1)
+        x = F.silu(self.conv(xc)).transpose(1, 2)               # causal: kernel only sees past + current
+        conv_state = xc[:, :, -(self.k - 1):]
+        dbc = self.x_proj(x)
+        dt, Bm, Cm = torch.split(dbc, [self.dt_rank, self.d_state, self.d_state], dim=-1)
+        dt = F.softplus(self.dt_proj(dt)).float()               # (B, T, d_inner)
+        A = -torch.exp(self.A_log.float())                      # (d_inner, d_state)
+        h = cache[1].float() if (cache is not None and cache[1] is not None) else \
+            torch.zeros(B, self.d_inner, self.d_state, device=u.device)
+        xf, Bf, Cf = x.float(), Bm.float(), Cm.float()
+        ys = []
+        for t in range(T):
+            dA = torch.exp(dt[:, t, :, None] * A)               # (B, d_inner, d_state)
+            h = dA * h + dt[:, t, :, None] * Bf[:, t, None, :] * xf[:, t, :, None]
+            ys.append((h * Cf[:, t, None, :]).sum(-1))
+        y = torch.stack(ys, 1) + xf * self.D
+        out = self.out_proj((y.to(u.dtype)) * F.silu(z))
+        new_cache = (conv_state, h) if cache is not None else None
+        return out, new_cache
+
+
 def _ffn_hidden(cfg: ModelConfig) -> int:
     hidden = int(cfg.ffn_mult * cfg.d_model)
     return 64 * ((hidden + 63) // 64)                              # multiple of 64: faster matmuls on GPU
@@ -235,7 +290,8 @@ class Block(nn.Module):
     def __init__(self, cfg: ModelConfig, layer_idx: int = 0):
         super().__init__()
         self.attn_norm, self.ffn_norm = RMSNorm(cfg.d_model), RMSNorm(cfg.d_model)
-        self.attn = Attention(cfg, layer_idx)
+        use_ssm = cfg.ssm_every > 0 and (layer_idx % cfg.ssm_every == cfg.ssm_every - 1)
+        self.attn = SelectiveSSM(cfg) if use_ssm else Attention(cfg, layer_idx)   # token mixer
         use_moe = cfg.ffn_type == "moe" and (layer_idx % max(1, cfg.moe_every) == max(1, cfg.moe_every) - 1)
         self.ffn = MoE(cfg) if use_moe else SwiGLU(cfg, glu=cfg.glu)
         self.adapter = TaskAdapter(cfg.d_model, cfg.n_tasks)

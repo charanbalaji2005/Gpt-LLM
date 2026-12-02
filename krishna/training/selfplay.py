@@ -21,6 +21,10 @@ from dataclasses import dataclass, field
 
 DOMAINS = ["arithmetic", "linear_equation", "comparison_logic", "syllogism", "graph_shortest_path", "sort_list",
            "string_reverse", "json_format", "word_limit", "grid_path"]
+# causal + abstract environments live in krishna/training/reasoning_envs.py (invented symbols, no world knowledge)
+EXTRA_DOMAINS = ["causal_intervention", "causal_counterfactual", "causal_confounding", "temporal_order", "analogy",
+                 "sequence_pattern", "rule_induction", "abduction", "constraint_csp"]
+ALL_DOMAINS = DOMAINS + EXTRA_DOMAINS
 NAMES = ["Asha", "Ravi", "Meera", "Arjun", "Kiran", "Divya", "Sanjay", "Lakshmi", "Vikram", "Priya"]
 WORDS = ["river", "planet", "garden", "music", "pencil", "window", "forest", "rocket", "candle", "bridge"]
 
@@ -104,6 +108,9 @@ def make_task(domain: str, difficulty: int = 1, rng: random.Random | None = None
         return Task(domain, d, f"On a {w}x{h} grid you start at the top-left and may only move right or down. "
                     f"What is the minimum number of moves to reach the bottom-right? End with 'The answer is N.'",
                     (w - 1) + (h - 1))
+    from krishna.training import reasoning_envs as RE
+    if domain in RE.CAUSAL + RE.ABSTRACT:
+        return RE.make(domain, d, r)
     raise ValueError(f"unknown domain {domain}")
 
 

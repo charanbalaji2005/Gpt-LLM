@@ -85,3 +85,46 @@ def test_train_rlvr_end_to_end(tiny):
     for k in ("heldout_acc_before", "heldout_acc_after", "reward_hacking_signals", "status", "last"):
         assert k in res
     assert {"reward", "kl", "entropy", "unique_frac"} <= set(res["last"])
+
+
+# ---------------------------------------------------------------- causal + abstract environments
+def test_new_domains_reference_and_wrong_answers():
+    from krishna.training import reasoning_envs as RE
+    rng = random.Random(5)
+    for dom in RE.CAUSAL + RE.ABSTRACT:
+        for d in (1, 2, 3):
+            t = SP.make_task(dom, d, rng)
+            assert SP.verify(t, SP.reference_solution(t))[0] == 1.0, (dom, t.prompt)
+            assert SP.verify(t, "The answer is definitely-wrong-zz.")[0] == 0.0
+
+
+def test_csp_solutions_are_unique_by_brute_force():
+    import itertools
+    from krishna.training import reasoning_envs as RE
+    rng = random.Random(1)
+    for _ in range(20):
+        t = RE.make("constraint_csp", 2, rng)
+        names = t.prompt.split("Each of ")[1].split(" takes")[0].split(", ")
+        cons = t.prompt.split(". ", 1)[1].rsplit(". What", 1)[0].split("; ")
+        sols = [p for p in itertools.permutations(range(1, len(names) + 1))
+                if all(dict(zip(names, p))[c.split()[0]] < dict(zip(names, p))[c.split()[2]] for c in cons)]
+        assert len(sols) == 1
+
+
+def test_heldout_compositions_never_in_training():
+    from krishna.training import reasoning_envs as RE
+    train = RE.batch(300, ["rule_induction"], seed=3)
+    assert not ({t.meta["composition"] for t in train} & RE.HELDOUT_COMPOSITIONS)
+    assert {t.meta["composition"] for t in RE.heldout_tasks(50)} <= RE.HELDOUT_COMPOSITIONS
+
+
+def test_intervention_differs_from_observation():
+    """do(X) cuts X's incoming edges: forcing X never changes X's causes."""
+    from krishna.training import reasoning_envs as RE
+    r = random.Random(0)
+    names, mech = RE._scm(r, 5)
+    roots = {names[0]: True}
+    x = names[2]
+    for v in (True, False):
+        forced = RE._run(names, mech, roots, {x: v})
+        assert forced[x] == v and forced[names[0]] == roots[names[0]]

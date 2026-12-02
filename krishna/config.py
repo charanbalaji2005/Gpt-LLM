@@ -63,6 +63,10 @@ class ModelConfig:
     moe_capacity_factor: float = 1.25
     moe_balance_weight: float = 0.01
     moe_zloss_weight: float = 0.001
+    ssm_every: int = 0               # 0 = attention only; 1 = pure SSM; k = SSM mixer in every k-th block (hybrid)
+    ssm_state: int = 16
+    ssm_expand: int = 2
+    ssm_conv: int = 4
     mtp_depth: int = 1               # multi-token prediction: 1 = next token only; D = also predict t+2..t+D
     mtp_weight: float = 0.3          # lambda_mtp
     use_lstm_memory: bool = True
@@ -117,6 +121,8 @@ PRESETS: dict[str, ModelConfig] = {
                               ffn_type="moe", moe_experts=8, moe_topk=2, moe_every=2),
     "knb-v2-recurrent": ModelConfig("knb-v2-recurrent", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2,
                                     lstm_hidden=512, reason_iters=4, reason_mode="act"),
+    "knb-v2-ssm": ModelConfig("knb-v2-ssm", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512,
+                              ssm_every=2),
     "knb-v2-longctx": ModelConfig("knb-v2-longctx", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512,
                                   max_seq_len=2048, sliding_window=256, global_every=4, attn_type="mla"),
 }

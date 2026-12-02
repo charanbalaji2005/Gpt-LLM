@@ -17,7 +17,8 @@
                      available from intent labels. Utilisation is returned for monitoring.
     RelevanceVerifier (KNB G / HCCE 7) dual encoder: score(context h_c, reply r) = s * cos(f(h_c), g(r)),
                      trained with in-batch InfoNCE (other replies are negatives); used for candidate
-                     reranking and as the metacognitive confidence signal.
+                     reranking and as the metacognitive confidence signal. krishna.brain.hcce adds
+                     context-dependent hard negatives, and a second instance (mem_scorer) for memory retrieval.
 
 Identity at initialisation everywhere a module writes into the language stream (plan tables, expert output
 projections, workspace read gate are zero), so a validated language model is unchanged until these
@@ -212,6 +213,7 @@ class RelevanceVerifier(nn.Module):
         self.rep = nn.Sequential(RMSNorm(d), nn.Linear(d, d), nn.SiLU(), nn.Linear(d, k))
         self.log_scale = nn.Parameter(torch.tensor(math.log(10.0)))
         self.calib = nn.Parameter(torch.tensor([1.0, 0.0]), requires_grad=False)   # Platt scaling (fitted later)
+        self.register_buffer("trained", torch.zeros(1))          # set to 1 by krishna.brain.hcce.train_hcce
 
     def embed(self, h_c, r):
         return F.normalize(self.ctx(h_c.float()), dim=-1), F.normalize(self.rep(r.float()), dim=-1)
@@ -240,6 +242,9 @@ class BrainModules(nn.Module):
         self.workspace = GlobalWorkspace(d, cfg.workspace_slots, cfg.workspace_iters, cfg.n_heads)
         self.ancf = ANCF(cfg)
         self.verifier = RelevanceVerifier(d, cfg.verifier_dim)
+        # HCCE 8: memory relevance (context state, stored fact); same dual-encoder form, trained with positive
+        # and negative facts by krishna.brain.hcce. Reads the stream only, never writes into it.
+        self.mem_scorer = RelevanceVerifier(d, cfg.verifier_dim)
         self.u_proj = nn.Linear(d, d, bias=False)                # understanding -> workspace source
         self.use_plan, self.use_workspace = True, True           # ablation switches (inference)
         self.emo_table = nn.Parameter(torch.randn(len(L.EMOTIONS), d) * 0.02)

@@ -1057,7 +1057,7 @@ def brain_architecture(size: str = "nano", reason_iters: int = 4, experts: int =
 
 
 def _brain_ckpt_any(size: str) -> Path:
-    for stage in ("brain", "reason_act", "reason", "memory", "sft", "pretrain"):
+    for stage in ("hcce", "brain", "reason_act", "reason", "memory", "sft", "pretrain"):
         p = C.CKPT_DIR / f"{size}_{stage}" / "best.pt"
         if p.exists():
             return p
@@ -1097,6 +1097,83 @@ def brain_train(size: str = "nano", init: Optional[Path] = None, steps: int = 20
     log(f"done: {res} -> {C.CKPT_DIR / f'{size}_brain' / 'best.pt'}")
 
 
+def _hcce_init(size: str, init: Optional[Path], add_brain: bool, dev):
+    from krishna.model.friendlm import FriendLM
+    init = init or next((p for p in (C.CKPT_DIR / f"{size}_hcce" / "best.pt", C.CKPT_DIR / f"{size}_brain" / "best.pt")
+                         if p.exists()), None)
+    if init is None and add_brain:
+        init = next((p for p in (C.CKPT_DIR / f"{size}_memory" / "best.pt", C.CKPT_DIR / f"{size}_sft" / "best.pt")
+                     if p.exists()), None)
+    if init is None or not Path(init).exists():
+        raise typer.BadParameter("no brain checkpoint: run `friendlm brain train` first (or pass --add-brain to "
+                                 "start from a validated sft/memory checkpoint)")
+    model, extra = FriendLM.load(init, dev, overrides={"brain": True} if add_brain else None)
+    if model.brain is None:
+        raise typer.BadParameter(f"{init} has no brain modules; pass --add-brain")
+    fp, tok = extra.get("tokenizer_fp"), _tok()
+    if fp and tok.fingerprint and fp != tok.fingerprint:
+        raise typer.BadParameter(f"{init} was trained with a different tokenizer")
+    return model, tok, Path(init)
+
+
+@brain_app.command("train-hcce")
+def brain_train_hcce(size: str = "nano", init: Optional[Path] = None, steps: int = 1500, batch: int = 32,
+                     lr: float = 1e-3, seq: int = 256, device: str = "auto",
+                     negatives: int = typer.Option(7, help="hard negatives per turn (wrong-turn first, then distractors)"),
+                     w_mem: float = 1.0, limit_dialogs: Optional[int] = typer.Option(None, help="subsample PersonaChat"),
+                     add_brain: bool = typer.Option(False, help="start from an sft/memory checkpoint (adds brain modules)")):
+    """HCCE: train the relevance verifier with context-dependent hard negatives and the memory scorer with
+    positive/negative persona facts (PersonaChat). Language backbone frozen; output {size}_hcce/best.pt."""
+    from krishna.brain.hcce import train_hcce
+    from krishna.training.data import SYSTEM_PROMPT
+    from krishna.training.trainer import set_seed
+    dev = _device(device)
+    model, tok, init = _hcce_init(size, init, add_brain, dev)
+    log(f"init {init}")
+    tc = _train_cfg(steps, batch, 1, lr, seq, False)
+    set_seed(tc.seed)
+    res = train_hcce(model, tok, tc, dev, C.CKPT_DIR / f"{size}_hcce", log=log, n_neg=negatives, w_mem=w_mem,
+                     limit_dialogs=limit_dialogs, system=SYSTEM_PROMPT)
+    log(f"done: {res} -> {C.CKPT_DIR / f'{size}_hcce' / 'best.pt'}")
+
+
+@brain_app.command("evaluate-hcce")
+def brain_evaluate_hcce(checkpoints: list[Path] = typer.Argument(None, help="default: {size}_brain and {size}_hcce"),
+                        size: str = "nano", n: int = 500, seq: int = 256, device: str = "auto"):
+    """Held-out PersonaChat: reply ranking (hits@1 of 20, MRR), wrong-turn rejection, memory recall@1 vs a
+    lexical baseline. Writes experiments/hcce/<name>_<time>.json."""
+    from krishna.brain.hcce import evaluate_hcce, load_personachat
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.data import SYSTEM_PROMPT
+    dev, tok = _device(device), _tok()
+    paths = list(checkpoints or [p for p in (C.CKPT_DIR / f"{size}_brain" / "best.pt",
+                                             C.CKPT_DIR / f"{size}_hcce" / "best.pt") if p.exists()])
+    if not paths:
+        raise typer.BadParameter("no brain checkpoints to evaluate")
+    va = load_personachat("valid")
+    if not va:
+        raise typer.BadParameter("PersonaChat (mohammad1994__personachat) not found under datasets/raw/friendly")
+    out_dir = C.ROOT / "experiments" / "hcce"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t = Table(title=f"HCCE evaluation · PersonaChat valid · n={n}")
+    cols = ("hits1", "mrr", "wrong_turn_acc", "mem_recall1", "mem_lexical1", "mem_chance")
+    t.add_column("checkpoint")
+    for c in cols:
+        t.add_column(c)
+    for p in paths:
+        model, _ = FriendLM.load(p, dev)
+        if model.brain is None:
+            log(f"[yellow]{p}: no brain modules, skipped[/yellow]")
+            continue
+        r = evaluate_hcce(model, tok, dev, va, n=n, seq=seq, system=SYSTEM_PROMPT)
+        r["checkpoint"], r["mem_scorer_trained"] = str(p), bool(model.brain.mem_scorer.trained)
+        (out_dir / f"{p.parent.name}_{time.strftime('%Y%m%d_%H%M%S')}.json").write_text(json.dumps(r, indent=2))
+        t.add_row(p.parent.name, *[f"{r[c]:.3f}" if c in r else "-" for c in cols])
+        del model
+    console.print(t)
+    log("hits1 chance = 0.050. mem_recall1 of an untrained scorer is near mem_chance; compare with mem_lexical1.")
+
+
 def _cognition_panel(c: dict) -> Panel:
     if not c:
         return Panel("(plain language model: no brain modules in this checkpoint)", title="cognition")
@@ -1109,6 +1186,14 @@ def _cognition_panel(c: dict) -> Panel:
              f"gates: workspace {c['workspace_gate']} · memory {c['memory_gate']} · reasoner {c['reasoner_gate']} "
              f"· reasoning depth {c['reason_depth']}",
              f"understand {c['understand_ms']} ms · total {c['total_ms']} ms" + (f" · VRAM {c['vram_gb']} GB" if "vram_gb" in c else "")]
+    if c.get("score_terms"):
+        lines.append(f"selected reply score {c['score']} = " + " ".join(f"{k} {v:+.3f}" for k, v in c["score_terms"].items()))
+    s = c.get("state")
+    if s:
+        lines.append(f"state: turn {s['turn']} · topic {'SHIFT' if s['topic_shift'] else 'same'} (cos "
+                     f"{s['topic_similarity']}, {s['topic_turns']} turns) · context-dependent {s['context_dependent']} "
+                     f"· goal {s['goal']} · uncertainty {s['uncertainty']}")
+        lines.append(f"       intents {s['intent_trace']} · emotion estimate {s['emotion_estimate']} · memories {s['memories']}")
     return Panel("\n".join(lines), title="cognition (measured)", border_style="magenta")
 
 

@@ -40,7 +40,7 @@ from krishna.router.ahmrr import AHMRRController
 from krishna.router.router import Router
 from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
 
-STAGE_PREFERENCE = ("brain", "memory", "personality", "sft", "pretrain")
+STAGE_PREFERENCE = ("hcce", "brain", "memory", "personality", "sft", "pretrain")
 
 
 @dataclass
@@ -110,6 +110,9 @@ class KrishnaEngine:
         self.memory = EpisodicMemory(user)
         self.session = session or uuid.uuid4().hex[:8]
         self.history: list[dict] = []
+        from krishna.brain.hcce import CognitiveState
+        self.cog_state = CognitiveState()              # HCCE 2: carried across turns (brain checkpoints)
+        self._last_turn = None
         self.lstm_state, self.turns = (None, 0)
         if self.model is not None and self.model.memory is not None:
             self.lstm_state, self.turns = self.memory.load_state(self.session, self.device)
@@ -235,6 +238,16 @@ class KrishnaEngine:
                 self.ctrl.observe_verification("math", False)
                 resp.tools.append(ToolOutput("math", f"not solved by tool: {e}", False, input=query,
                                              status="error", error=str(e)))
+        mem_scores = [(m.text, round(m.score, 3)) for m in mems]
+        if "memory" in d.components and mems and self.model is not None and self.tok is not None:
+            # HCCE 8: a TRAINED memory scorer re-ranks the lexical hits given the conversation and drops the
+            # ones it judges irrelevant, so unrelated memories cannot dominate (None = scorer untrained)
+            from krishna.brain.hcce import select_memories
+            sel = select_memories(self.model, self.tok, self._prompt(query, task, None, None),
+                                  [m.text for m in mems], task_id=TASK_INDEX.get(task))
+            if sel is not None:
+                mems = [m for t, _ in sel for m in mems if m.text == t]
+                mem_scores = sel
         if "memory" in d.components and mems:
             resp.memories_used = [m.text for m in mems]
         memory_txt = "; ".join(resp.memories_used) or None
@@ -258,6 +271,8 @@ class KrishnaEngine:
             # the user would see e.g. "Total = 17" before grounding replaces it with "2+2 = 4"
             will_check = (math_out is not None and math_out.verified) or flags.get("identity") or wants_code
             stream = None if (self.grounding and will_check) else on_token
+            self.cog_state.observe_message(query, bool(self.history))
+            self._last_turn = None
             resp.text, resp.gen_stats = self._generate(query, task, context, memory_txt, stream)
             resp.cognition = resp.gen_stats.pop("cognition", {})
             resp.raw_model_text = resp.text
@@ -267,6 +282,10 @@ class KrishnaEngine:
             if self.grounding:
                 self._verify_and_ground(query, task, resp, context, memory_txt, flags, math_out, wants_code)
             self._update_lstm(query, resp.text, task)
+            if self._last_turn is not None:               # once per turn, from the first (main) generation
+                self.cog_state.update(self._last_turn.h_c, self._last_turn.cognition,
+                                      mem_scores if resp.memories_used else [])
+                resp.cognition["state"] = self.cog_state.snapshot()
         self.memory.log_message(self.session, "user", query, "user")
         self.memory.log_message(self.session, "assistant", resp.text, resp.source)
         # Only verified model replies go back into the model's context. Abstentions, fallbacks and tool
@@ -348,8 +367,11 @@ class KrishnaEngine:
                     on_token(piece)
         if getattr(self.model, "brain", None) is not None:      # understand -> plan -> generate -> verify
             from krishna.brain.runtime import BrainRuntime
-            turn = BrainRuntime(self.model, self.tok).respond(ids, task, g, TASK_INDEX.get(task), self.lstm_state,
-                                                                banned, cb)
+            turn = BrainRuntime(self.model, self.tok).respond(
+                ids, task, g, TASK_INDEX.get(task), self.lstm_state, banned, cb, history=self.history,
+                state=self.cog_state, memory_texts=memory.split("; ") if memory else None)
+            if seed is None:
+                self._last_turn = turn
             if on_token and len(turn.candidates) > 1:
                 on_token(turn.text)                               # several candidates: show the selected one
             elif on_token:
@@ -427,6 +449,8 @@ class KrishnaEngine:
 
     def reset(self):
         self.history = []
+        from krishna.brain.hcce import CognitiveState
+        self.cog_state, self._last_turn = CognitiveState(), None
         if self.model is not None and self.model.memory is not None:
             self.lstm_state, self.turns = self.model.memory.init_state(1, self.device), 0
         self.memory.reset_session(self.session)

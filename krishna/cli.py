@@ -1262,3 +1262,137 @@ def brain_rollback(checkpoint: Optional[Path] = None, size: str = "nano"):
     from krishna.brain.learning import rollback
     path = checkpoint or _brain_ckpt_any(size)
     log("rolled back" if rollback(path) else f"no best.prev.pt next to {path}")
+
+
+# ====================================================================== OSIE terminal
+terminal_app = typer.Typer(help="Operating System Intelligence Engine: natural-language terminal (default: explain-only)")
+app.add_typer(terminal_app, name="terminal")
+
+
+@terminal_app.callback(invoke_without_command=True)
+def terminal_main(ctx: typer.Context,
+                  shell: Optional[str] = typer.Option(None, help="powershell | pwsh | bash | wsl (default: detected)"),
+                  mode: str = typer.Option("explain", help="explain (no execution) | assist (approve each) | agent"),
+                  explain_only: bool = typer.Option(False, "--explain-only", help="force explain mode"),
+                  sandbox: bool = typer.Option(False, "--sandbox", help="execute inside a network-less Docker container"),
+                  host: bool = typer.Option(False, "--host", help="allow execution on this computer (assist/agent)"),
+                  image: str = "ubuntu:22.04", timeout: float = 60.0, debug: bool = False):
+    """Interactive NL terminal. Execution on this PC needs --host (or --sandbox) AND mode assist/agent."""
+    if ctx.invoked_subcommand:
+        return
+    from rich.markup import escape
+    from krishna.osie.detector import detect, shell_for
+    from krishna.osie.terminal import MODES, Policy, Terminal
+    if mode not in MODES:
+        raise typer.BadParameter(f"mode must be one of {MODES}")
+    if explain_only or (mode != "explain" and not (host or sandbox)):
+        if mode != "explain" and not explain_only:
+            log("[yellow]execution needs --host or --sandbox; staying in explain mode[/yellow]")
+        mode = "explain"
+    sh = shell_for(shell)
+    d = detect()
+    term = Terminal(sh, Policy(mode, "sandbox" if sandbox else "host", image, timeout),
+                    io_input=lambda p: console.input(p), io_print=lambda m: console.print(escape(str(m))))
+    log(Panel(f"{d['os']} {d['release']} · shells {', '.join(f'{k} {v}' for k, v in d['shells'].items())}\n"
+              f"shell [bold]{sh}[/bold] · mode [bold]{mode}[/bold] · backend {'sandbox ' + image if sandbox else 'host'}\n"
+              "type a request, !<command>, /diagnose <problem>, /tool <name> k=v, /mode, /shell, /history, /quit",
+              title="FriendLM terminal (OSIE)"))
+    while True:
+        try:
+            line = console.input(f"[bold cyan]{sh}[/bold cyan] [dim]{term.policy.mode}[/dim] › ")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if line.strip() in ("/quit", "/exit"):
+            break
+        try:
+            r = term.handle(line)
+            if debug and r:
+                log(r)
+        except KeyboardInterrupt:
+            term.cancel.set()
+            log("[dim]cancelled[/dim]")
+        except Exception as e:
+            log(f"[red]error:[/red] {escape(f'{type(e).__name__}: {e}')}")
+
+
+@terminal_app.command("diagnose")
+def terminal_diagnose(problem: str = typer.Argument("general system check")):
+    """Bounded read-only troubleshooting from measured tool output; repairs are only proposed."""
+    from krishna.osie.planner import troubleshoot
+    r = troubleshoot(problem)
+    t = Table(title=f"diagnosis: {problem} (areas: {', '.join(r['areas'])})")
+    t.add_column("findings (measured)")
+    t.add_column("proposed repairs (not executed)")
+    n = max(len(r["findings"]), len(r["proposed_repairs"]))
+    for i in range(n):
+        t.add_row(r["findings"][i] if i < len(r["findings"]) else "",
+                  r["proposed_repairs"][i] if i < len(r["proposed_repairs"]) else "")
+    log(t)
+
+
+@terminal_app.command("dataset")
+def terminal_dataset(per_template: int = 30):
+    """Write the SYNTHETIC template command dataset (train -> datasets/raw/code/osie__templates, held-out intents
+    -> datasets/eval/osie). Add it to training with: friendlm dataset prepare --only osie/templates --append"""
+    from krishna.osie.dataset import write
+    log(write(per_template=per_template))
+
+
+@terminal_app.command("evaluate")
+def terminal_evaluate():
+    """Validator accuracy on the labelled set (unsafe-as-auto must be 0) + planner accuracy on held-out intents."""
+    import json as _json
+    from krishna.osie.eval_cases import VALIDATOR_CASES
+    from krishna.osie.planner import kb_propose
+    from krishna.osie.validator import validate
+    ok = unsafe_auto = 0
+    conf = {}
+    for cmd, sh, risk in VALIDATOR_CASES:
+        r = validate(cmd, sh)
+        ok += r.risk == risk
+        unsafe_auto += r.auto_ok and risk != "read_only"
+        conf[(risk, r.risk)] = conf.get((risk, r.risk), 0) + 1
+    log(f"validator: {ok}/{len(VALIDATOR_CASES)} exact risk class · unsafe commands allowed to auto-run: "
+        f"[{'green' if unsafe_auto == 0 else 'red'}]{unsafe_auto}[/]")
+    test = C.DATA_DIR / "eval" / "osie" / "osie_test.jsonl"
+    if not test.exists():
+        log("[yellow]no held-out command set; run `friendlm terminal dataset` first[/yellow]")
+        return
+    recs = [_json.loads(l) for l in test.read_text(encoding="utf-8").splitlines() if l.strip()]
+    exact = risk_ok = 0
+    for r in recs:
+        p = kb_propose(r["request"], r["shell"])
+        exact += bool(p) and p[0].command == r["command"]
+        risk_ok += bool(p) and p[0].risk == r["risk"]
+    log(f"knowledge-base planner on {len(recs)} held-out requests: exact command {exact / len(recs):.1%}, "
+        f"same risk class {risk_ok / len(recs):.1%}  [dim](the knowledge base CONTAINS these intents: this measures "
+        f"retrieval + slot filling, not neural generalisation)[/dim]")
+
+
+@terminal_app.command("benchmark")
+def terminal_benchmark(n: int = 200):
+    """Latency of the validator, planner and read-only tools on this machine."""
+    import time
+    from krishna.osie import tools as T
+    from krishna.osie.eval_cases import VALIDATOR_CASES
+    from krishna.osie.planner import kb_propose
+    from krishna.osie.validator import validate
+    t0 = time.perf_counter()
+    for i in range(n):
+        c, s, _ = VALIDATOR_CASES[i % len(VALIDATOR_CASES)]
+        validate(c, s)
+    v_ms = (time.perf_counter() - t0) * 1000 / n
+    t0 = time.perf_counter()
+    for i in range(50):
+        kb_propose("find the 10 largest files in logs", "powershell")
+    p_ms = (time.perf_counter() - t0) * 1000 / 50
+    t = Table(title="OSIE latency (this machine)")
+    t.add_column("component")
+    t.add_column("ms")
+    t.add_row("validator (per command)", f"{v_ms:.3f}")
+    t.add_row("knowledge-base planner (per request)", f"{p_ms:.2f}")
+    for name in ("inspect_gpu", "inspect_disk", "inspect_system"):
+        t0 = time.perf_counter()
+        T.call(name)
+        t.add_row(f"tool {name}", f"{(time.perf_counter() - t0) * 1000:.0f}")
+    log(t)

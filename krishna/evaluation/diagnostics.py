@@ -296,9 +296,12 @@ def lstm_influence(model, tok, prompts: list[str], history_turns: int = 3) -> di
         p0 = model(x, task_ids=tid)["logits"][0, -1].float().log_softmax(-1)
         p1 = model(x, task_ids=tid, mem_state=st)["logits"][0, -1].float().log_softmax(-1)
         kls.append(float((p1.exp() * (p1 - p0)).sum()))
-        e = model.backbone.embed(x, tid)
-        m = model.memory.proj(st[0])[:, None, :].expand_as(e)
-        gates.append(float(torch.sigmoid(model.memory.gate(torch.cat([e, m], -1))).mean()))
+        if hasattr(model.memory, "gate_value"):                     # cross-attention memory: tanh(alpha)
+            gates.append(model.memory.gate_value())
+        else:                                                       # legacy additive memory
+            e = model.backbone.embed(x, tid)
+            m = model.memory.proj(st[0])[:, None, :].expand_as(e)
+            gates.append(float(torch.sigmoid(model.memory.gate(torch.cat([e, m], -1))).mean()))
     return {"lstm": True, "state_norm": float(st[0].norm()), "mean_gate": sum(gates) / len(gates),
             "mean_kl_nats": sum(kls) / len(kls), "max_kl_nats": max(kls)}
 

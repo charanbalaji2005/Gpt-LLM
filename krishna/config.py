@@ -50,6 +50,10 @@ class ModelConfig:
     n_tasks: int = len(TASKS)
     use_lstm_memory: bool = True
     lstm_hidden: int = 256
+    memory_type: str = "xattn"   # xattn: attention-pooled write + gated cross-attention read (default)
+                                 # gated_add: legacy additive memory (checkpoints before 2026-12-02)
+    memory_cell: str = "lstm"    # lstm | gru (comparative alternative)
+    memory_slots: int = 4        # memory vectors the Transformer can attend to
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -63,6 +67,17 @@ PRESETS: dict[str, ModelConfig] = {
     "plus": ModelConfig("plus", n_layers=10, d_model=640, n_heads=10, n_kv_heads=5, lstm_hidden=640),
     "pro":  ModelConfig("pro", n_layers=12, d_model=768, n_heads=12, n_kv_heads=4, lstm_hidden=768,
                         vocab_size=16384),
+    # Krishna Neural Brain language-cortex sizes. Counts measured with an 8192-token vocabulary
+    # (experiments/benchmarks/size_bench_20261202.txt, RTX 4050 6 GB, bf16, seq 512, batch 16).
+    "knb-nano": ModelConfig("knb-nano", n_layers=6, d_model=320, n_heads=5, n_kv_heads=1, lstm_hidden=320),
+    #   10.76M params · 73.8k tok/s · 2.02 GB peak
+    "knb-tiny": ModelConfig("knb-tiny", n_layers=8, d_model=512, n_heads=8, n_kv_heads=2, lstm_hidden=512),
+    #   30.43M params · ~45k tok/s (23M: 48.8k) · ~3 GB peak
+    "knb-base": ModelConfig("knb-base", n_layers=10, d_model=640, n_heads=10, n_kv_heads=2, lstm_hidden=640),
+    #   54.01M params · use --grad-ckpt above batch 8
+    "knb-advanced": ModelConfig("knb-advanced", n_layers=12, d_model=768, n_heads=12, n_kv_heads=4,
+                                lstm_hidden=768),
+    #   ~90M params · experimental: 6.4 GB without gradient checkpointing (spills), 2.4 GB / 13k tok/s with it
 }
 
 

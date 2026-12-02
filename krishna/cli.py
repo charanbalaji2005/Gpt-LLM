@@ -354,7 +354,7 @@ def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int
 
 
 @train_app.command("memory")
-def train_memory_cmd(size: str = "nano", steps: int = 500, lr: float = 1e-4, seq: int = 384, tbptt: int = 4,
+def train_memory_cmd(size: str = "nano", steps: int = 500, lr: float = 1e-3, seq: int = 384, tbptt: int = 4,
                      device: str = "auto", init: Optional[Path] = None,
                      replay_ratio: float = typer.Option(0.0, help="fraction of steps on single-turn SFT replay "
                                                                  "(only useful when the backbone is trained)"),

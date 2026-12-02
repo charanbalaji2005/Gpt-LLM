@@ -166,12 +166,16 @@ class Transformer(nn.Module):
             x = x + self.task_emb(task_ids)[:, None, :]
         return x
 
-    def run_blocks(self, x, task_ids=None, kv_cache=None, start_pos: int = 0):
+    def run_blocks(self, x, task_ids=None, kv_cache=None, start_pos: int = 0, inject=None):
+        """inject = (layer_index, fn): fn(x) is applied to the residual stream BEFORE that block
+        (used by the conversational memory's cross-attention read)."""
         T = x.shape[1]
         cos = self.rope_cos[start_pos:start_pos + T]
         sin = self.rope_sin[start_pos:start_pos + T]
         new_caches = []
         for i, blk in enumerate(self.blocks):
+            if inject is not None and i == inject[0]:
+                x = inject[1](x)
             cache = kv_cache[i] if kv_cache is not None else None
             if self.grad_checkpointing and self.training and cache is None:
                 x, nc = checkpoint(blk, x, cos, sin, task_ids, None, use_reentrant=False)

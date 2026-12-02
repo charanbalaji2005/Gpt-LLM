@@ -107,8 +107,18 @@ def test_gradients_reach_lstm_memory_and_adapters(cfg):
     st = m.memory.update(o1["hidden"], torch.ones(1, 8, dtype=torch.bool), st)
     loss = m(x, targets=x, mem_state=st, task_ids=torch.tensor([0]))["loss"]
     loss.backward()
+    # gated cross-attention memory: at init tanh(alpha)=0, so only the gate itself receives gradient;
+    # the write path (pooling, LSTM cell, slots) learns once the gate opens (tests/test_memory.py)
+    assert m.memory.alpha.grad.abs().sum() > 0
+    m.zero_grad()
+    with torch.no_grad():
+        m.memory.alpha.fill_(0.5)
+    o1 = m(x, return_hidden=True, task_ids=torch.tensor([0]))
+    st = m.memory.update(o1["hidden"], torch.ones(1, 8, dtype=torch.bool), m.memory.init_state(1, "cpu"))
+    loss = m(x, targets=x, mem_state=st, task_ids=torch.tensor([0]))["loss"]
+    loss.backward()
     assert m.memory.cell.weight_ih.grad.abs().sum() > 0
-    assert m.memory.gate.weight.grad.abs().sum() > 0
+    assert m.backbone.blocks[0].adapter.up.grad.abs().sum() > 0      # up is zero-init: it learns first
 
 
 def test_save_load_roundtrip(cfg, tmp_path):

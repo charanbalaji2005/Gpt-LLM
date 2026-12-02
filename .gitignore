@@ -1,0 +1,16 @@
+datasets/raw/
+datasets/processed/
+checkpoints/
+experiments/
+krishna_state.sqlite
+__pycache__/
+*.egg-info/
+.kaggle/
+kaggle.json
+.venv/
+.pytest_cache/
+*.log
+*.pt
+*.safetensors
+*.bin
+reports/

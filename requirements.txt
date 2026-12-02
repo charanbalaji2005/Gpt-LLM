@@ -1,0 +1,18 @@
+# Install PyTorch with CUDA FIRST (RTX 4050): see README, e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+tokenizers>=0.15
+numpy
+pandas
+pyarrow
+typer>=0.12
+rich>=13
+sympy>=1.12
+scipy
+kaggle>=1.6
+ddgs
+requests
+beautifulsoup4
+pypdf
+safetensors
+pytest
+# optional: faiss-cpu

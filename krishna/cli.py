@@ -1,0 +1,794 @@
+"""friendlm - command line interface for FriendLM and the Krishna Engine.
+
+Typical first run (offline, minutes on CPU):
+    friendlm doctor
+    friendlm dataset demo && friendlm dataset prepare
+    friendlm tokenizer train --vocab 4096
+    friendlm train overfit
+    friendlm train pretrain --size nano --steps 300
+    friendlm train sft --size nano --steps 300
+    friendlm chat
+"""
+from __future__ import annotations
+
+import json
+import platform
+import time
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.table import Table
+
+from krishna import config as C
+
+app = typer.Typer(help="FriendLM · Krishna Engine — a from-scratch hybrid language model", no_args_is_help=True,
+                  pretty_exceptions_show_locals=False)
+dataset_app, tok_app, model_app, train_app = (typer.Typer(no_args_is_help=True) for _ in range(4))
+rag_app, web_app, math_app, dsa_app = (typer.Typer(no_args_is_help=True) for _ in range(4))
+mem_app, eval_app, research_app = (typer.Typer(no_args_is_help=True) for _ in range(3))
+for name, sub, help_ in [("dataset", dataset_app, "Kaggle discovery, download, cleaning"),
+                         ("tokenizer", tok_app, "Train / test the custom BPE tokenizer"),
+                         ("model", model_app, "Model sizes, parameter counts, memory"),
+                         ("train", train_app, "Training stages"), ("rag", rag_app, "Local knowledge index"),
+                         ("web", web_app, "DuckDuckGo search tool"), ("math", math_app, "SymPy math engine"),
+                         ("dsa", dsa_app, "Run & verify code in the sandbox"),
+                         ("memory", mem_app, "Episodic memory"), ("evaluate", eval_app, "Measured evaluation"),
+                         ("research", research_app, "Ablations, calibration, reports")]:
+    app.add_typer(sub, name=name, help=help_)
+
+def _utf8_stdio() -> None:
+    """Windows consoles default to cp1252/cp850: printing Hindi/Telugu/emoji (or a U+FFFD from a split
+    multi-byte token) raised UnicodeEncodeError and killed `friendlm chat`. Force UTF-8, never crash."""
+    import sys
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+_utf8_stdio()
+console = Console()
+log = console.print
+
+
+def _tok():
+    from krishna.tokenizer.bpe import KrishnaTokenizer
+    return KrishnaTokenizer.load()
+
+
+def _device(pref: str):
+    from krishna.training.trainer import pick_device
+    return pick_device(pref)
+
+
+# ====================================================================== doctor
+@app.command()
+def doctor():
+    """Check Python, PyTorch, CUDA, GPU memory, disk, optional tools and project state."""
+    import shutil
+    import torch
+    t = Table(title="FriendLM doctor", show_header=False)
+    t.add_row("Python", platform.python_version())
+    t.add_row("PyTorch", torch.__version__)
+    if torch.cuda.is_available():
+        p = torch.cuda.get_device_properties(0)
+        t.add_row("GPU", f"{p.name} · {p.total_memory / 1e9:.1f} GB · CC {p.major}.{p.minor}")
+        t.add_row("bf16", str(torch.cuda.is_bf16_supported()))
+    else:
+        t.add_row("GPU", "[yellow]CUDA not available → CPU mode (install the CUDA build of PyTorch)[/yellow]")
+    t.add_row("Disk free", f"{shutil.disk_usage(C.ROOT).free / 1e9:.1f} GB at {C.ROOT}")
+    for mod in ("tokenizers", "kaggle", "ddgs", "sympy", "faiss", "pypdf", "bs4", "safetensors"):
+        try:
+            __import__(mod)
+            t.add_row(mod, "[green]ok[/green]")
+        except Exception:
+            t.add_row(mod, "[yellow]missing (optional)[/yellow]" if mod in ("faiss",) else "[red]missing[/red]")
+    kaggle_cfg = Path.home() / ".kaggle" / "kaggle.json"
+    import os
+    t.add_row("Kaggle creds", "[green]found[/green]" if kaggle_cfg.exists() or os.environ.get("KAGGLE_KEY")
+              else "[yellow]not found (~/.kaggle/kaggle.json)[/yellow]")
+    for tool in ("gcc", "g++", "javac", "docker"):
+        t.add_row(tool, "[green]ok[/green]" if shutil.which(tool) else "[dim]not found[/dim]")
+    t.add_row("Tokenizer", "[green]trained[/green]" if C.TOKENIZER_PATH.exists() else "not trained")
+    from krishna.engine import find_checkpoint
+    t.add_row("Checkpoint", str(find_checkpoint() or "none"))
+    console.print(t)
+
+
+# ====================================================================== datasets
+@dataset_app.command("discover")
+def ds_discover(category: list[str] = typer.Option(None, "--category", "-c", help="e.g. math, friendly"),
+                per_query: int = 3):
+    """Search Kaggle for every dataset family in the plan; save REAL ids to the manifest."""
+    from krishna.data.kaggle_engine import discover
+    found = discover(category, per_query, log)
+    t = Table(title=f"{len(found)} Kaggle datasets discovered")
+    for col in ("category", "ref", "size MB", "license", "votes"):
+        t.add_column(col)
+    for e in found:
+        t.add_row(e.category, e.ref, f"{e.size_bytes / 1e6:.1f}", e.license[:25], str(e.votes))
+    console.print(t)
+    log("Review licenses, then: friendlm dataset approve <ref> ...  or  --top 1 --max-mb 500")
+
+
+@dataset_app.command("list")
+def ds_list(status: Optional[str] = None):
+    """Show the manifest (discovered / approved / downloaded / failed)."""
+    from krishna.data.kaggle_engine import load_manifest
+    t = Table(title="Dataset manifest")
+    for col in ("status", "category", "ref", "MB", "license", "sha256"):
+        t.add_column(col)
+    for e in sorted(load_manifest().values(), key=lambda e: (e.status, e.category)):
+        if status and e.status != status:
+            continue
+        t.add_row(e.status, e.category, e.ref, f"{e.size_bytes / 1e6:.0f}", e.license[:22], e.sha256[:10])
+    console.print(t)
+
+
+@dataset_app.command("approve")
+def ds_approve(refs: list[str] = typer.Argument(None), top: int = typer.Option(0, help="auto-approve top-N per query"),
+               max_mb: float = typer.Option(1024, help="size cap for auto-approve")):
+    """Approve datasets for download (explicitly, or top-N per search query under a size cap)."""
+    from krishna.data.kaggle_engine import approve
+    a = approve(refs, top, max_mb)
+    log(f"[green]approved {len(a)}[/green]: {', '.join(a) or '-'}")
+
+
+@dataset_app.command("download")
+def ds_download(budget_gb: float = typer.Option(40.0, help="total storage budget for raw data")):
+    """Download all approved datasets via the Kaggle API (resumable, checksummed)."""
+    from krishna.data.kaggle_engine import download_approved
+    C.ensure_dirs()
+    download_approved(budget_gb, log)
+
+
+@dataset_app.command("demo")
+def ds_demo():
+    """Write a tiny offline demo corpus (to test the pipeline without Kaggle)."""
+    from krishna.data.demo import write_demo
+    C.ensure_dirs()
+    write_demo()
+    log(f"[green]demo raw data written to {C.RAW_DIR}[/green]")
+
+
+@dataset_app.command("prepare")
+def ds_prepare(max_per_file: Optional[int] = typer.Option(None, help="cap records per file (quick experiments)"),
+               only: list[str] = typer.Option(None, "--only", help="process only these dataset refs (owner/name)"),
+               append: bool = typer.Option(False, help="append to existing processed files instead of rewriting")):
+    """Clean, deduplicate, PII-scrub, split and contamination-filter everything in datasets/raw."""
+    from krishna.data.prepare import prepare
+    from krishna.tracking import log_activity
+    t0 = time.time()
+    stats = prepare(max_per_file, log, only or None, append)
+    log_activity("dataset", 1)
+    _show_stats(stats)
+    log(f"done in {time.time() - t0:.1f}s")
+
+
+@dataset_app.command("stats")
+def ds_stats():
+    """Show statistics of the processed data."""
+    p = C.PROCESSED_DIR / "stats.json"
+    if not p.exists():
+        raise typer.Exit(log("[red]run `friendlm dataset prepare` first[/red]"))
+    _show_stats(json.loads(p.read_text()))
+
+
+def _show_stats(stats):
+    t = Table(title="Processed data")
+    t.add_column("split/file"); t.add_column("records", justify="right")
+    for k, v in sorted(stats["records"].items()):
+        t.add_row(k, f"{v:,}")
+    console.print(t)
+    log(f"dropped: {stats['dropped']}   languages: {stats['lang']}   est. tokens: {stats.get('est_tokens')}")
+
+
+# ====================================================================== tokenizer
+@tok_app.command("train")
+def tok_train(vocab: int = typer.Option(8192, help="4096 / 8192 / 16384 / 32768")):
+    """Train the byte-level BPE tokenizer from scratch on the processed corpus."""
+    from krishna.data.prepare import tokenizer_corpus
+    from krishna.tokenizer.bpe import KrishnaTokenizer
+    tok = KrishnaTokenizer.train(tokenizer_corpus(), vocab)
+    log(f"[green]tokenizer saved[/green] → {C.TOKENIZER_PATH} (vocab {tok.vocab_size})")
+    tok_test()
+
+
+@tok_app.command("test")
+def tok_test(text: Optional[str] = None):
+    """Round-trip test and fertility (tokens/word) for English, Hindi, Telugu, code, math."""
+    tok = _tok()
+    samples = {"english": "Hey bro, how was your day? Did the CUDA kernel finally work?",
+               "hindi": "नमस्ते दोस्त, आज तुम्हारा दिन कैसा रहा?", "telugu": "హాయ్ స్నేహితుడా, ఈ రోజు ఎలా ఉంది?",
+               "code": "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)",
+               "math": "∫ x^2 dx = x^3/3 + C,  d/dx sin(x) = cos(x)", "emoji": "That's awesome 🎉🔥"}
+    if text:
+        samples = {"input": text}
+    t = Table(title="Tokenizer test")
+    for c in ("kind", "tokens", "tokens/word", "round-trip"):
+        t.add_column(c)
+    for k, s in samples.items():
+        ids = tok.encode(s)
+        t.add_row(k, str(len(ids)), f"{tok.fertility(s):.2f}", "[green]ok[/green]" if tok.decode(ids) == s else "[red]diff[/red]")
+    console.print(t)
+    log("[dim]High tokens/word for Hindi/Telugu → add more Indic data or raise --vocab.[/dim]")
+
+
+# ====================================================================== model
+@model_app.command("info")
+def model_info(batch: int = 16, seq: int = 256):
+    """Exact parameter count and estimated training VRAM for every preset."""
+    import torch
+    from krishna.model.friendlm import FriendLM
+    from krishna.model.transformer import estimate_train_memory_gb
+    vram = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else None
+    vocab = _tok().vocab_size if C.TOKENIZER_PATH.exists() else None
+    t = Table(title=f"FriendLM presets (batch {batch} × seq {seq})")
+    for c in ("size", "layers", "d_model", "heads/kv", "vocab", "params", "train VRAM est.", "fits?"):
+        t.add_column(c)
+    for name, cfg in C.PRESETS.items():
+        cfg = C.ModelConfig(**{**cfg.to_dict(), **({"vocab_size": vocab} if vocab else {})})
+        with torch.device("meta"):
+            n = FriendLM(cfg).num_params()
+        gb = estimate_train_memory_gb(n, cfg, batch, seq)
+        fits = "-" if vram is None else ("[green]yes[/green]" if gb < vram * 0.85 else "[red]reduce batch / use grad-ckpt[/red]")
+        t.add_row(name, str(cfg.n_layers), str(cfg.d_model), f"{cfg.n_heads}/{cfg.n_kv_heads}", str(cfg.vocab_size),
+                  f"{n / 1e6:.2f} M", f"{gb:.2f} GB", fits)
+    console.print(t)
+
+
+# ====================================================================== training
+def _cfg(size: str):
+    cfg = C.PRESETS[size]
+    return C.ModelConfig(**{**cfg.to_dict(), "vocab_size": _tok().vocab_size})
+
+
+@train_app.command("overfit")
+def train_overfit(steps: int = 150, device: str = "auto"):
+    """Sanity check required before real training: the model must memorise one tiny batch."""
+    import torch
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.data import ChatDataset, collate
+    tok, dev = _tok(), _device(device)
+    torch.manual_seed(0)
+    model = FriendLM(_cfg("nano")).to(dev)
+    ds = ChatDataset(tok, "train", 128)
+    b = collate([ds[i] for i in range(min(4, len(ds)))])
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    first = None
+    for s in range(steps):
+        out = model(b["input_ids"].to(dev), targets=b["targets"].to(dev), loss_mask=b["loss_mask"].to(dev),
+                    task_ids=b["task_ids"].to(dev) if b["task_ids"] is not None else None)
+        opt.zero_grad(); out["loss"].backward(); opt.step()
+        first = first or out["loss"].item()
+        if s % 25 == 0 or s == steps - 1:
+            log(f"step {s:4d}  loss {out['loss'].item():.4f}")
+    final = out["loss"].item()
+    ok = final < 0.3 * first
+    log(f"[{'green' if ok else 'red'}]overfit test {'PASSED' if ok else 'FAILED'}[/] loss {first:.3f} → {final:.3f}")
+    raise typer.Exit(0 if ok else 1)
+
+
+def _train_cfg(steps, batch, accum, lr, seq, grad_ckpt, warmup=None, **extra):
+    return C.TrainConfig(max_steps=steps, batch_size=batch, grad_accum=accum, lr=lr, min_lr=lr / 10, seq_len=seq,
+                         warmup_steps=warmup if warmup is not None else max(10, steps // 20),
+                         eval_every=max(25, steps // 10), save_every=max(50, steps // 5),
+                         grad_checkpointing=grad_ckpt, extra=extra)
+
+
+@train_app.command("pretrain")
+def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 6e-4,
+                   seq: int = 256, device: str = "auto", grad_ckpt: bool = False, resume: bool = False):
+    """Stage 1: causal language modelling on general text, from random weights."""
+    from krishna.training.data import PretrainDataset, build_pretrain_bin
+    from krishna.training.trainer import Trainer, set_seed
+    from krishna.model.friendlm import FriendLM
+    tok, dev = _tok(), _device(device)
+    for split in ("train", "val"):
+        if not (C.PROCESSED_DIR / split / "pretrain.bin").exists():
+            build_pretrain_bin(tok, split, log)
+    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
+    set_seed(tc.seed)
+    model = FriendLM(_cfg(size)).to(dev)
+    log(Panel(f"FriendLM {size} · {model.num_params() / 1e6:.2f} M params · random init · device {dev}",
+              title="Stage 1 · pretraining"))
+    tr = Trainer(model, tc, "pretrain", dev)
+    if resume and (tr.out_dir / "last.pt").exists():
+        tr.resume(tr.out_dir / "last.pt")
+        log(f"resumed at step {tr.step}")
+    tr.fit(PretrainDataset("train", seq), PretrainDataset("val", seq, 10_000), log=log)
+
+
+@train_app.command("sft")
+def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 3e-4,
+              seq: int = 384, alpha: float = 0.5, device: str = "auto", init: Optional[Path] = None,
+              grad_ckpt: bool = False, resume: bool = False, no_task_tokens: bool = False):
+    """Stage 2-3: multitask conversation / info / math / code training with assistant-only loss."""
+    from krishna.training.data import ChatDataset
+    from krishna.training.trainer import Trainer, load_or_init, set_seed
+    tok, dev = _tok(), _device(device)
+    init = init or C.CKPT_DIR / f"{size}_pretrain" / "best.pt"
+    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
+    set_seed(tc.seed)
+    model = load_or_init(_cfg(size), init, dev)
+    log(f"init from {'[green]' + str(init) + '[/green]' if init.exists() else '[yellow]random (no pretrain ckpt)[/yellow]'}")
+    train_ds = ChatDataset(tok, "train", seq, use_task_tokens=not no_task_tokens)
+    try:
+        val_ds = ChatDataset(tok, "val", seq, use_task_tokens=not no_task_tokens)
+    except ValueError:
+        val_ds = None
+    log(f"task mix (records): {train_ds.task_counts()}  · sampling alpha={alpha}")
+    tr = Trainer(model, tc, "sft", dev)
+    if resume and (tr.out_dir / "last.pt").exists():
+        tr.resume(tr.out_dir / "last.pt")
+    tr.fit(train_ds, val_ds, train_ds.sample_weights(alpha), log=log)
+
+
+@train_app.command("memory")
+def train_memory_cmd(size: str = "nano", steps: int = 500, lr: float = 1e-4, seq: int = 384, tbptt: int = 4,
+                     device: str = "auto", init: Optional[Path] = None,
+                     replay_ratio: float = typer.Option(0.5, help="fraction of steps on single-turn SFT replay"),
+                     backbone_lr_mult: float = typer.Option(0.1, help="backbone LR = lr x this (memory gets lr)")):
+    """Stage 4: joint Transformer + LSTM memory training on multi-turn conversations (TBPTT)."""
+    from krishna.training.data import iter_conversations
+    from krishna.training.trainer import load_or_init, train_memory
+    tok, dev = _tok(), _device(device)
+    init = init or C.CKPT_DIR / f"{size}_sft" / "best.pt"
+    model = load_or_init(_cfg(size), init, dev)
+    tc = _train_cfg(steps, 1, 1, lr, seq, False, tbptt=tbptt, replay_ratio=replay_ratio,
+                    backbone_lr_mult=backbone_lr_mult)
+    replay = iter_conversations("train", min_assistant_turns=1, limit=50000)
+    train_memory(model, tok, iter_conversations("train"), tc, dev, C.CKPT_DIR / f"{size}_memory", log, replay=replay)
+
+
+@train_app.command("retriever")
+def train_retriever(steps: int = 1000, batch: int = 64, device: str = "auto", ict_pairs: int = 20000):
+    """Stage 5: dense retrieval encoder from scratch (InfoNCE + BM25 hard negatives)."""
+    import random
+    from krishna.data.prepare import iter_processed
+    from krishna.rag.encoder import inverse_cloze_pairs, train_encoder
+    tok, dev = _tok(), _device(device)
+    pairs, passages = [], []
+    for r in iter_processed("train"):
+        if r.get("context"):
+            pairs.append((r["messages"][0]["content"], r["context"]))
+        elif r.get("type") == "text" and len(passages) < 200_000:
+            passages.append(r["text"])
+    pairs += inverse_cloze_pairs(passages, ict_pairs, random.Random(0)) if passages else []
+    log(f"{len(pairs):,} training pairs (QA + inverse cloze)")
+    train_encoder(tok, pairs, dev, steps, min(batch, len(pairs)), log=log)
+    log("[green]retriever saved[/green]; rebuild the index with `friendlm rag index` to add dense vectors")
+
+
+@train_app.command("router")
+def train_router_cmd(epochs: int = 5, per_task: int = 20000):
+    """Stage 8: train the intent router from scratch on task-labelled user turns."""
+    from krishna.data.prepare import iter_processed
+    from krishna.router.router import train_router
+    ex, counts = [], {}
+    for r in iter_processed("train", "chat_"):
+        t = r.get("task", "friendly")
+        if counts.get(t, 0) < per_task:
+            ex.append((r["messages"][0]["content"], t))
+            counts[t] = counts.get(t, 0) + 1
+    log(f"router examples: {counts}")
+    _, acc = train_router(_tok(), ex, epochs, log=log)
+    log(f"[green]router saved[/green] · dev accuracy {acc:.3f}")
+
+
+@train_app.command("status")
+def train_status():
+    """Recent training runs with their latest losses (from the SQLite tracker)."""
+    from krishna import tracking
+    t = Table(title="Training runs")
+    for c in ("id", "stage", "model", "status", "minutes", "last train loss", "best val loss"):
+        t.add_column(c)
+    for rid, stage, model, status, st, fin in tracking.recent_runs():
+        tl = tracking.run_metric(rid, "train_loss") or tracking.run_metric(rid, "memory_loss")
+        vl = tracking.run_metric(rid, "val_loss")
+        t.add_row(str(rid), stage, model, status, f"{((fin or time.time()) - st) / 60:.1f}",
+                  f"{tl[-1][1]:.4f}" if tl else "-", f"{min(v for _, v in vl):.4f}" if vl else "-")
+    console.print(t)
+
+
+# ====================================================================== RAG / web / math / dsa
+@rag_app.command("index")
+def rag_index(folder: Path = C.KNOWLEDGE_DIR, from_datasets: bool = typer.Option(True, help="add QA passages"),
+              device: str = "auto", max_passages: int = 50000):
+    """Build the hybrid index from ./knowledge (txt/md/pdf/code) + dataset passages."""
+    from krishna.data.prepare import iter_processed
+    from krishna.rag.encoder import ENCODER_PATH, DualEncoder
+    from krishna.rag.index import KnowledgeIndex
+    extra = []
+    if from_datasets:
+        for r in iter_processed("train"):
+            if r.get("context"):
+                extra.append((r.get("source", "dataset"), r["context"]))
+                if len(extra) >= max_passages:
+                    break
+    tok = _tok() if C.TOKENIZER_PATH.exists() else None
+    enc = DualEncoder.load(device=_device(device)) if ENCODER_PATH.exists() and tok else None
+    KnowledgeIndex.build(folder, extra, tok, enc, _device(device), log)
+    log(f"dense vectors: {'yes' if enc else 'no (BM25 only — run `friendlm train retriever`)'}")
+
+
+@rag_app.command("search")
+def rag_search(query: str, k: int = 5, mode: str = "hybrid"):
+    """Search the local knowledge index (bm25 | dense | hybrid)."""
+    from krishna.rag.index import KnowledgeIndex, confidence
+    idx = KnowledgeIndex.load()
+    if idx is None:
+        raise typer.Exit(log("[red]no index: run `friendlm rag index`[/red]"))
+    q_emb = None
+    from krishna.rag.encoder import ENCODER_PATH, DualEncoder, batch_encode
+    if idx.emb is not None and ENCODER_PATH.exists():
+        q_emb = batch_encode(DualEncoder.load(), _tok(), [query], "cpu")[0].numpy()
+    hits = idx.search(query, k, q_emb, mode=mode)
+    for i, h in enumerate(hits, 1):
+        console.print(Panel(h.chunk.text[:500], title=f"[{i}] {h.chunk.title}#{h.chunk.position}  score {h.score:.4f}  "
+                            f"bm25 #{h.bm25_rank} dense #{h.dense_rank}", subtitle=h.chunk.source))
+    log(f"retrieval confidence: {confidence(hits)}")
+
+
+@web_app.command("search")
+def web_search_cmd(query: str, n: int = 5, fetch: int = 2):
+    """DuckDuckGo search with page extraction, credibility scores and caching."""
+    from krishna.tools.web_search import web_search
+    try:
+        results = web_search(query, n, fetch)
+    except Exception as e:
+        raise typer.Exit(log(f"[red]search unavailable:[/red] {type(e).__name__}: {str(e)[:200]}\n"
+                             "[dim]Check your internet connection; DuckDuckGo may also be rate-limiting.[/dim]"))
+    if not results:
+        log("[yellow]no results[/yellow]")
+    for i, r in enumerate(results, 1):
+        console.print(Panel((r.passage or r.snippet)[:600], title=f"[{i}] {r.title}",
+                            subtitle=f"{r.url}  · credibility {r.credibility}"))
+
+
+@web_app.command("read")
+def web_read_cmd(url: str, query: str = typer.Option("", "--query", "-q", help="only the paragraphs relevant to this")):
+    """Read one web page (robots.txt respected, public URLs only) and show its main content."""
+    from krishna.tools.web_search import read_url
+    try:
+        r = read_url(url, query, max_chars=3000)
+    except Exception as e:
+        raise typer.Exit(log(f"[red]could not read page:[/red] {type(e).__name__}: {str(e)[:200]}"))
+    console.print(Panel(r.passage or "(no readable text)", title=r.title, subtitle=f"{r.url} · credibility {r.credibility}"))
+
+
+@web_app.command("site")
+def web_site_cmd(site: str, query: str, n: int = 5, fetch: int = 2):
+    """Search inside one website, e.g.  friendlm web site docs.python.org "list comprehension"."""
+    from krishna.tools.web_search import site_search
+    try:
+        results = site_search(query, site, n, fetch)
+    except Exception as e:
+        raise typer.Exit(log(f"[red]search unavailable:[/red] {type(e).__name__}: {str(e)[:200]}"))
+    if not results:
+        log(f"[yellow]no results on {site}[/yellow]")
+    for i, r in enumerate(results, 1):
+        console.print(Panel((r.passage or r.snippet)[:600], title=f"[{i}] {r.title}", subtitle=r.url))
+
+
+@math_app.command("solve")
+def math_solve(query: str):
+    """e.g. 'solve x^2-5x+6=0', 'integrate sin(x)^2', 'det [[1,2],[3,4]]', 'solve ode y'' + y = 0'."""
+    from krishna.tools.math_engine import MathError, solve_query
+    try:
+        r = solve_query(query)
+    except MathError as e:
+        raise typer.Exit(log(f"[red]{e}[/red]"))
+    if r is None:
+        raise typer.Exit(log("[yellow]Not a symbolic request the tool recognises (word problems go to the model).[/yellow]"))
+    body = f"[bold]{r.answer}[/bold]\n\n" + "\n".join(r.steps) + f"\n\nLaTeX: {r.latex}"
+    console.print(Panel(body, title=f"{r.kind} · {'[green]verified[/green]' if r.verified else '[yellow]unverified[/yellow]'}",
+                        subtitle=r.verification))
+
+
+@dsa_app.command("run")
+def dsa_run(file: Path, tests: Optional[Path] = typer.Option(None, help="JSON list of {input, output}"),
+            lang: Optional[str] = None, unsafe_local: bool = False):
+    """Compile & run a solution against test cases in the sandbox (python/c/cpp/java)."""
+    from krishna.tools.code_sandbox import Sandbox
+    lang = lang or {".py": "python", ".c": "c", ".cpp": "cpp", ".cc": "cpp", ".java": "java"}[file.suffix]
+    cases = json.loads(tests.read_text(), strict=False) if tests else [{"input": "", "output": ""}]
+    rep = Sandbox(allow_unsafe=unsafe_local).run_tests(file.read_text(), lang, cases)
+    if not rep.compiled:
+        raise typer.Exit(log(Panel(rep.compile_error, title="[red]compile error[/red]")))
+    t = Table(title=f"{lang} · backend {rep.backend} · {rep.passed}/{rep.total} passed")
+    for c in ("#", "input", "expected", "got", "time s", "ok"):
+        t.add_column(c)
+    for i, r in enumerate(rep.results, 1):
+        t.add_row(str(i), r["input"][:30], r["expected"][:30], r["got"][:30], str(r["time_s"]),
+                  "[green]✓[/green]" if r["passed"] else f"[red]✗ {r['error'][:40]}[/red]")
+    console.print(t)
+    log("[dim]Runtime on a few inputs does not prove asymptotic complexity.[/dim]")
+
+
+# ====================================================================== chat
+def _render(resp, show_debug: bool):
+    if getattr(resp, "source", "model") not in ("model", "model_regenerated"):
+        console.print(f"  [yellow]↳ reply source: {resp.source}[/yellow] "
+                      f"[dim]{resp.verification.get('final', '')}[/dim]")
+        if show_debug and resp.raw_model_text:
+            from rich.markup import escape
+            console.print(f"  [dim]raw model text (rejected): {escape(repr(resp.raw_model_text))}[/dim]")
+    for t in resp.tools:
+        mark = {True: "[green]verified[/green]", False: "[red]failed[/red]", None: ""}[t.verified]
+        console.print(f"  [cyan]⚙ {t.tool}[/cyan] {t.summary} {mark} [dim]{t.latency_ms:.0f} ms[/dim]")
+        if t.tool == "web" and t.detail and t.status == "ok":
+            from rich.markup import escape
+            console.print(f"[dim]{escape(t.detail)}[/dim]")
+    if resp.memories_used:
+        console.print(f"  [magenta]🧠 memory:[/magenta] {'; '.join(resp.memories_used)}")
+    if resp.memories_stored:
+        console.print(f"  [magenta]💾 remembered:[/magenta] {'; '.join(resp.memories_stored)}")
+    for i, (title, url) in enumerate(resp.citations[:5], 1):
+        console.print(f"  [blue][{i}][/blue] {title} [dim]{url}[/dim]")
+    if show_debug:
+        console.print(f"  [dim]task={resp.task} strategy={resp.strategy} probs={resp.probs}\n"
+                      f"  J={resp.decision.get('score')} Q={resp.decision.get('Q')} R={resp.decision.get('R')} "
+                      f"L={resp.decision.get('L')} C={resp.decision.get('C')} top={resp.decision.get('top')}\n"
+                      f"  gen={resp.gen_stats} total={resp.total_ms:.0f} ms[/dim]")
+
+
+@app.command()
+def chat(offline: bool = typer.Option(False, help="disable web search"), router: str = "hybrid",
+         checkpoint: Optional[Path] = None, temperature: float = 0.8, max_tokens: int = 160,
+         debug: bool = typer.Option(False, help="show routing decisions"), session: Optional[str] = None,
+         unsafe_local: bool = typer.Option(False, help="allow code runs without a real sandbox")):
+    """Interactive chat with streaming. Commands: /why /memory /forget <id> /reset /quit"""
+    from krishna.engine import KrishnaEngine
+    from krishna.inference.generate import GenConfig
+    eng = KrishnaEngine(checkpoint, router_mode=router, online=not offline, allow_unsafe_code=unsafe_local,
+                        session=session, gen=GenConfig(max_new_tokens=max_tokens, temperature=temperature))
+    console.print(Panel(f"Model: {eng.ckpt or '[yellow]none (tools only)[/yellow]'}\nDevice: {eng.device} · "
+                        f"session {eng.session} · router {eng.router.mode} · web {'on' if eng.online else 'off'} · "
+                        f"RAG {'on' if eng.available()['rag'] else 'off'}",
+                        title="FriendLM · Krishna Engine", subtitle="/why /memory /forget /reset /quit"))
+    if getattr(eng, "load_error", ""):
+        log(f"[red]Model not loaded:[/red] {eng.load_error}")
+    last = None
+    while True:
+        try:
+            q = console.input("[bold green]you ›[/bold green] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not q:
+            continue
+        if q in ("/quit", "/exit"):
+            break
+        if q == "/reset":
+            eng.reset(); log("[dim]conversation + LSTM state reset[/dim]"); continue
+        if q == "/memory":
+            for m in eng.memory.all():
+                log(f"  #{m.id} {m.text} [dim](importance {m.importance}, used {m.uses}×)[/dim]")
+            continue
+        if q.startswith("/forget"):
+            arg = q.split(maxsplit=1)[1] if " " in q else ""
+            n = eng.memory.forget(everything=True) if arg == "all" else eng.memory.forget(int(arg)) if arg.isdigit() else 0
+            log(f"[dim]deleted {n} memories[/dim]"); continue
+        if q == "/why":
+            if last:
+                _render(last, True)
+            continue
+        console.print("[bold blue]friendlm ›[/bold blue] ", end="")
+        try:
+            last = eng.respond(q, on_token=lambda s: console.print(s, end="", markup=False, highlight=False))
+        except KeyboardInterrupt:
+            console.print("\n[dim](generation interrupted)[/dim]")
+            continue
+        except Exception as e:                               # one bad turn must never end the session
+            import traceback
+            from rich.markup import escape
+            console.print(f"\n[red]error while answering:[/red] {escape(f'{type(e).__name__}: {e}')}")
+            if debug:
+                console.print(traceback.format_exc(), markup=False, highlight=False)
+            continue
+        streamed = last.gen_stats.get("streamed", False)
+        if eng.model is None:
+            console.print(last.text, style="dim", end="")
+        elif not streamed:                                   # buffered: print the final (verified) reply
+            console.print(last.text, markup=False, highlight=False, end="")
+        elif last.text != last.raw_model_text:               # streamed text was rejected afterwards
+            console.print("\n[yellow]corrected ›[/yellow] ", end="")
+            console.print(last.text, markup=False, highlight=False, end="")
+        console.print()
+        _render(last, debug)
+
+
+@app.command()
+def ask(query: str, offline: bool = False, debug: bool = True, json_out: bool = False):
+    """Single question (scriptable). Prints the reply, tool results and routing."""
+    from krishna.engine import KrishnaEngine
+    eng = KrishnaEngine(online=not offline)
+    r = eng.respond(query)
+    if json_out:
+        from dataclasses import asdict
+        print(json.dumps(asdict(r), indent=2, default=str))
+        return
+    console.print(Panel(r.text or "(empty)", title="FriendLM reply (generated by the model)"))
+    _render(r, debug)
+
+
+# ====================================================================== memory
+@mem_app.command("list")
+def mem_list(user: str = "default"):
+    from krishna.memory.episodic import EpisodicMemory
+    for m in EpisodicMemory(user).all():
+        log(f"#{m.id}  {m.text}  [dim]key={m.key} importance={m.importance} uses={m.uses}[/dim]")
+
+
+@mem_app.command("forget")
+def mem_forget(mem_id: int, user: str = "default"):
+    from krishna.memory.episodic import EpisodicMemory
+    log(f"deleted {EpisodicMemory(user).forget(mem_id)}")
+
+
+@mem_app.command("clear")
+def mem_clear(user: str = "default", yes: bool = typer.Option(False, "--yes")):
+    from krishna.memory.episodic import EpisodicMemory
+    if yes or typer.confirm("Delete ALL memories?"):
+        log(f"deleted {EpisodicMemory(user).forget(everything=True)}")
+
+
+# ====================================================================== evaluation & research
+@eval_app.command("lm")
+def eval_lm(checkpoint: Optional[Path] = None, split: str = "val", device: str = "auto"):
+    """Held-out perplexity of a checkpoint."""
+    from krishna.engine import find_checkpoint
+    from krishna.evaluation.evaluate import lm_perplexity
+    from krishna.model.friendlm import FriendLM
+    ck = checkpoint or find_checkpoint()
+    model, _ = FriendLM.load(ck, _device(device))
+    log({"checkpoint": str(ck), **lm_perplexity(model, split)})
+
+
+@eval_app.command("retrieval")
+def eval_retrieval(split: str = "test", limit: int = 500):
+    """Recall@K / MRR / nDCG for BM25, dense and hybrid retrieval."""
+    from krishna.evaluation.evaluate import retrieval_metrics
+    from krishna.rag.encoder import ENCODER_PATH, DualEncoder
+    enc = DualEncoder.load() if ENCODER_PATH.exists() else None
+    log(retrieval_metrics(_tok(), enc, split, limit))
+
+
+@eval_app.command("math")
+def eval_math(split: str = "test", limit: int = 100):
+    """GSM8K-style exact match: unaided model vs tool-assisted (reported separately)."""
+    from krishna.engine import KrishnaEngine
+    from krishna.evaluation.evaluate import math_exact_match
+    log(math_exact_match(KrishnaEngine(online=False), split, limit))
+
+
+@research_app.command("ablation")
+def research_ablation(per_task: int = 20, configs: list[str] = typer.Option(None, "--config"),
+                      online: bool = False, out: Path = Path("experiments/ablation.json"),
+                      save_dev: Optional[Path] = Path("experiments/ablation_dev.jsonl")):
+    """Run baselines B0..B7 on one held-out set; saves measured results for the paper."""
+    from krishna.engine import KrishnaEngine
+    from krishna.evaluation.evaluate import ablation, build_eval_set
+    es = build_eval_set(per_task)
+    if not es:
+        raise typer.Exit(log("[red]no held-out chat data[/red]"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    res = ablation(lambda: KrishnaEngine(online=online), es, configs, save_dev, log)
+    out.write_text(json.dumps(res, indent=2))
+    t = Table(title=f"Ablation on {len(es)} held-out items")
+    for c in ("config", "model correct", "model-or-tool correct", "mean latency s", "p95 s"):
+        t.add_column(c)
+    for k, v in res.items():
+        t.add_row(k, f"{v['model_correct']:.3f}", f"{v['model_or_tool_correct']:.3f}",
+                  f"{v['latency_mean_s']:.3f}", f"{v['latency_p95_s']:.3f}")
+    console.print(t)
+    log(f"saved → {out}. 'correct' is a token-overlap proxy: pair it with human evaluation.")
+
+
+@research_app.command("calibrate")
+def research_calibrate(dev: Path = Path("experiments/ablation_dev.jsonl"), latency_weight: float = 0.1):
+    """Fit AHMRR's λ weights on ablation dev results."""
+    from krishna.router.ahmrr import AHMRRController
+    lam, score = AHMRRController().calibrate(str(dev), latency_weight)
+    Path("experiments").mkdir(exist_ok=True)
+    Path("experiments/ahmrr_lambdas.json").write_text(json.dumps({"lambdas": lam, "objective": score}))
+    log(f"λ = {lam}  objective = {score:.4f}  → experiments/ahmrr_lambdas.json")
+
+
+@research_app.command("report")
+def research_report(out: Path = Path("experiments/report")):
+    """Export all tracked runs/metrics/routing decisions to CSV + a markdown summary."""
+    import csv
+    from krishna.tracking import db
+    out.mkdir(parents=True, exist_ok=True)
+    with db() as c:
+        for table in ("runs", "metrics", "routing", "activity"):
+            rows = c.execute(f"SELECT * FROM {table}").fetchall()
+            cols = [d[0] for d in c.execute(f"SELECT * FROM {table} LIMIT 0").description]
+            with open(out / f"{table}.csv", "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f); w.writerow(cols); w.writerows(rows)
+        strat = c.execute("SELECT strategy, COUNT(*), AVG(latency_ms) FROM routing GROUP BY strategy").fetchall()
+    md = ["# FriendLM measured results", "", "| strategy | queries | mean latency ms |", "|---|---|---|"]
+    md += [f"| {s} | {n} | {l:.1f} |" for s, n, l in strat]
+    abl = Path("experiments/ablation.json")
+    if abl.exists():
+        md += ["", "## Ablation", "", "| config | model correct | model-or-tool | latency s |", "|---|---|---|---|"]
+        for k, v in json.loads(abl.read_text()).items():
+            md.append(f"| {k} | {v['model_correct']:.3f} | {v['model_or_tool_correct']:.3f} | {v['latency_mean_s']:.3f} |")
+    (out / "summary.md").write_text("\n".join(md))
+    console.print(Markdown("\n".join(md)))
+    log(f"exported → {out}")
+
+
+@app.command()
+def heatmap(kind: Optional[str] = None, weeks: int = 20):
+    """GitHub-style activity heatmap from REAL logged activity (training, datasets)."""
+    import datetime as dt
+    from krishna.tracking import activity_by_day
+    data = {d: (a, ok) for d, a, ok in activity_by_day(kind)}
+    today = dt.date.today()
+    start = today - dt.timedelta(days=today.weekday() + 7 * (weeks - 1))
+    mx = max((a for a, _ in data.values()), default=1)
+    shades = ["#161b22", "#0e4429", "#006d32", "#26a641", "#39d353"]
+    for wd in range(7):
+        line = ""
+        for w in range(weeks):
+            day = start + dt.timedelta(days=7 * w + wd)
+            a, ok = data.get(day.isoformat(), (0, 1))
+            color = "#da3633" if not ok else shades[0 if a == 0 else min(4, 1 + int(3 * a / mx))]
+            line += f"[{color}]■[/] " if day <= today else "  "
+        console.print(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][wd], line)
+    log(f"[dim]{sum(a for a, _ in data.values()):.0f} logged events · red = failed run[/dim]")
+
+
+if __name__ == "__main__":
+    app()
+
+
+# ====================================================================== diagnostics
+@app.command()
+def diagnose(size: Optional[str] = typer.Option(None, help="only checkpoints of this size, e.g. nano"),
+             device: str = "auto", data: bool = typer.Option(True, help="also analyse the processed data")):
+    """Stage 0: measure data coverage, pipeline invariants and every checkpoint's behaviour."""
+    from krishna.evaluation import diagnostics as D
+    r = D.run(size, device, log=log, with_data=data)
+    if "data" in r:
+        t = Table(title="SFT data (train split, sampled)")
+        for c in ("file", "records", "zero-loss", "median loss tok", "<=2-word replies", "placeholders"):
+            t.add_column(c)
+        for k, v in r["data"].items():
+            if k.startswith("_"):
+                continue
+            t.add_row(k, f"{v['records']:,}", f"{v['zero_loss_frac']:.1%}", str(v["median_loss_tokens"]),
+                      f"{v['short_reply_frac']:.1%}", f"{v['placeholder_frac']:.1%}")
+        log(t)
+        pb = r["data"].get("_pretrain_bin")
+        if pb:
+            log(f"pretrain.bin: {pb['tokens']:,} tokens" + ("  [red]STALE: pretrain.jsonl is newer[/red]" if pb["stale"] else ""))
+    t = Table(title="Checkpoints (held-out val loss on assistant tokens; probes)")
+    for c in ("checkpoint", "params", "pipeline", "friendly", "info", "math", "code", "empty", "p(stop@1)", "distinct-2"):
+        t.add_column(c)
+    for name, e in r["checkpoints"].items():
+        if "pipeline" not in e:
+            t.add_row(name, f"{e['params'] / 1e6:.1f}M", f"[red]{e.get('error')}[/red]", *[""] * 7)
+            continue
+        pl = e["pipeline"]
+        ok = all(pl[k] for k in ("mask_only_assistant", "label_shift", "causal_ok", "kv_cache_ok"))
+        tl = e["task_loss_val"]
+        b = e.get("heldout") or e["probes"]
+        t.add_row(name, f"{e['params'] / 1e6:.1f}M", "[green]ok[/green]" if ok else f"[red]{pl}[/red]",
+                  *[f"{tl.get(k, float('nan')):.3f}" for k in ("friendly", "information", "math", "code")],
+                  f"{b['empty_rate']:.0%}", f"{b['mean_first_token_stop_prob']:.4f}", f"{b['distinct2']:.2f}")
+    log(t)
+    from rich.markup import escape
+    for name, e in r["checkpoints"].items():
+        if "probes" in e:
+            log(f"[bold]{name}[/bold]")
+            for row in e["probes"]["samples"]:
+                log(f"  [dim]{escape(row['prompt'])}[/dim] → {escape(row['reply'][:120])}")
+    log(f"[dim]full report: {r['_path']}[/dim]")

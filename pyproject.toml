@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "friendlm"
+version = "0.1.0"
+description = "FriendLM + Krishna Engine: a from-scratch hybrid Transformer-LSTM language model with RAG, web search and verified reasoning tools"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.2", "tokenizers>=0.15", "numpy", "pandas", "pyarrow", "typer>=0.12", "rich>=13",
+  "sympy>=1.12", "scipy", "kaggle>=1.6", "ddgs", "requests", "beautifulsoup4", "pypdf", "safetensors",
+]
+
+[project.optional-dependencies]
+faiss = ["faiss-cpu"]
+dev = ["pytest"]
+
+[project.scripts]
+friendlm = "krishna.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["krishna*"]

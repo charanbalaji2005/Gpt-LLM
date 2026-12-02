@@ -285,12 +285,14 @@ def _train_cfg(steps, batch, accum, lr, seq, grad_ckpt, warmup=None, **extra):
 def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 6e-4,
                    seq: int = 256, device: str = "auto", grad_ckpt: bool = False, resume: bool = False):
     """Stage 1: causal language modelling on general text, from random weights."""
-    from krishna.training.data import PretrainDataset, build_pretrain_bin
+    from krishna.training.data import PretrainDataset, build_pretrain_bin, pretrain_bin_is_stale
     from krishna.training.trainer import Trainer, set_seed
     from krishna.model.friendlm import FriendLM
     tok, dev = _tok(), _device(device)
     for split in ("train", "val"):
-        if not (C.PROCESSED_DIR / split / "pretrain.bin").exists():
+        stale, why = pretrain_bin_is_stale(split)
+        if stale:          # the bin is a cache of processed JSONL + tokenizer: rebuild when either changed
+            log(f"[yellow]{split}/pretrain.bin is stale ({'; '.join(why)}); rebuilding[/yellow]")
             build_pretrain_bin(tok, split, log)
     tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
     set_seed(tc.seed)
@@ -307,7 +309,10 @@ def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum
 @train_app.command("sft")
 def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 3e-4,
               seq: int = 384, alpha: float = 0.5, device: str = "auto", init: Optional[Path] = None,
-              grad_ckpt: bool = False, resume: bool = False, no_task_tokens: bool = False):
+              grad_ckpt: bool = False, resume: bool = False, no_task_tokens: bool = False,
+              mix: str = typer.Option("tokens", help="tokens = 25/25/20/15/15 supervised-token targets; "
+                                                     "alpha = old n^alpha record sampling"),
+              max_epochs: float = typer.Option(4.0, help="warn if a task would be repeated more than this")):
     """Stage 2-3: multitask conversation / info / math / code training with assistant-only loss."""
     from krishna.training.data import ChatDataset
     from krishna.training.trainer import Trainer, load_or_init, set_seed
@@ -322,18 +327,39 @@ def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int
         val_ds = ChatDataset(tok, "val", seq, use_task_tokens=not no_task_tokens)
     except ValueError:
         val_ds = None
-    log(f"task mix (records): {train_ds.task_counts()}  · sampling alpha={alpha}")
+    if train_ds.skipped:
+        log(f"skipped records: {dict(train_ds.skipped)}")
+    weights = train_ds.token_balanced_weights() if mix == "tokens" else train_ds.sample_weights(alpha)
+    draws = steps * batch * accum
+    rep = train_ds.mix_report(weights, draws)
+    t = Table(title=f"SFT mix ({mix}) for {draws:,} samples")
+    for c in ("task", "records", "short", "draw share", "token share", "sup tok/sample", "epochs"):
+        t.add_column(c)
+    for task, r in sorted(rep.items()):
+        ep = r["expected_epochs"]
+        t.add_row(task, f"{r['records']:,}", f"{r['short_frac']:.0%}", f"{r['draw_share']:.1%}",
+                  f"{r['token_share']:.1%}", f"{r['mean_sup_tokens']:.0f}",
+                  f"[red]{ep}[/red]" if ep > max_epochs else str(ep))
+    log(t)
+    over = [k for k, r in rep.items() if r["expected_epochs"] > max_epochs]
+    if over:
+        log(f"[yellow]{', '.join(over)} would be repeated more than {max_epochs} times: expect memorisation. "
+            f"Add data for these tasks or reduce --steps.[/yellow]")
+    tc.extra["mix"] = {"mode": mix, "report": rep}
     tr = Trainer(model, tc, "sft", dev)
     if resume and (tr.out_dir / "last.pt").exists():
         tr.resume(tr.out_dir / "last.pt")
-    tr.fit(train_ds, val_ds, train_ds.sample_weights(alpha), log=log)
+    tr.fit(train_ds, val_ds, weights, log=log)
+    log(f"samples replaced because they had no supervised tokens: {train_ds.replaced}")
 
 
 @train_app.command("memory")
 def train_memory_cmd(size: str = "nano", steps: int = 500, lr: float = 1e-4, seq: int = 384, tbptt: int = 4,
                      device: str = "auto", init: Optional[Path] = None,
-                     replay_ratio: float = typer.Option(0.5, help="fraction of steps on single-turn SFT replay"),
-                     backbone_lr_mult: float = typer.Option(0.1, help="backbone LR = lr x this (memory gets lr)")):
+                     replay_ratio: float = typer.Option(0.0, help="fraction of steps on single-turn SFT replay "
+                                                                 "(only useful when the backbone is trained)"),
+                     backbone_lr_mult: float = typer.Option(0.0, help="0 = frozen language backbone (default); "
+                                                                     ">0 = backbone LR = lr x this")):
     """Stage 4: joint Transformer + LSTM memory training on multi-turn conversations (TBPTT)."""
     from krishna.training.data import iter_conversations
     from krishna.training.trainer import load_or_init, train_memory
@@ -342,8 +368,10 @@ def train_memory_cmd(size: str = "nano", steps: int = 500, lr: float = 1e-4, seq
     model = load_or_init(_cfg(size), init, dev)
     tc = _train_cfg(steps, 1, 1, lr, seq, False, tbptt=tbptt, replay_ratio=replay_ratio,
                     backbone_lr_mult=backbone_lr_mult)
-    replay = iter_conversations("train", min_assistant_turns=1, limit=50000)
-    train_memory(model, tok, iter_conversations("train"), tc, dev, C.CKPT_DIR / f"{size}_memory", log, replay=replay)
+    replay = iter_conversations("train", min_assistant_turns=1, limit=50000) if replay_ratio > 0 else None
+    val = list(iter_conversations("val", limit=200))
+    train_memory(model, tok, iter_conversations("train"), tc, dev, C.CKPT_DIR / f"{size}_memory", log,
+                 replay=replay, val_conversations=val)
 
 
 @train_app.command("retriever")
@@ -639,6 +667,32 @@ def mem_clear(user: str = "default", yes: bool = typer.Option(False, "--yes")):
 
 
 # ====================================================================== evaluation & research
+@eval_app.command("conversation")
+def eval_conversation(checkpoint: Optional[Path] = typer.Argument(None, help="default: newest best.pt per stage"),
+                      device: str = "auto", ranking_n: int = 200, samples: int = 3,
+                      size: Optional[str] = None):
+    """Phase-4 gate: raw-model conversation validation (no tools). Fixed thresholds, Markdown of every reply."""
+    from krishna.evaluation import conversation_eval as CE
+    from krishna.evaluation.diagnostics import find_stage_checkpoints
+    paths = [checkpoint] if checkpoint else list(find_stage_checkpoints(size).values())
+    t = Table(title="Conversation validation (raw model)")
+    for c in ("checkpoint", "rank@1 friendly", "greet", "casual", "multi", "ctx", "emo", "ambig",
+              "math*", "code*", "know*", "mem*", "loops", "code leak", "GATE"):
+        t.add_column(c)
+    for p in paths:
+        r = CE.evaluate_checkpoint(p, device, ranking_n, samples, log=log)
+        cp = r["suite"]["category_pass"]
+        f = lambda k: f"{cp.get(k, 0):.0%}"  # noqa: E731
+        t.add_row(Path(p).parent.name, f"{r['ranking']['friendly'].get('acc@1', float('nan')):.2f}",
+                  f("greeting"), f("casual"), f("multi_turn"), f("context_dependent"), f("emotional"),
+                  f("ambiguous"), f("math"), f("programming"), f("knowledge"), f("memory_recall"),
+                  f"{r['suite']['loop_rate']:.0%}", f"{r['suite']['code_leak_rate']:.0%}",
+                  "[green]PASS[/green]" if r["gate"]["passed"] else "[red]FAIL[/red]")
+        log(f"[dim]{r['_paths'][1]}[/dim]")
+    log(t)
+    log("[dim]* = reported, not gated (tools carry math/knowledge; memory recall is from the transcript)[/dim]")
+
+
 @eval_app.command("lm")
 def eval_lm(checkpoint: Optional[Path] = None, split: str = "val", device: str = "auto"):
     """Held-out perplexity of a checkpoint."""
@@ -753,42 +807,46 @@ if __name__ == "__main__":
 # ====================================================================== diagnostics
 @app.command()
 def diagnose(size: Optional[str] = typer.Option(None, help="only checkpoints of this size, e.g. nano"),
-             device: str = "auto", data: bool = typer.Option(True, help="also analyse the processed data")):
-    """Stage 0: measure data coverage, pipeline invariants and every checkpoint's behaviour."""
+             device: str = "auto", data: bool = typer.Option(True, help="also audit processed data + pretrain.bin"),
+             samples: int = typer.Option(200, help="records sampled per chat file")):
+    """Stage 0: measure data, pipeline mechanics and every checkpoint's raw behaviour (no tools)."""
+    from rich.markup import escape
     from krishna.evaluation import diagnostics as D
-    r = D.run(size, device, log=log, with_data=data)
+    r = D.run(size, device, log=log, with_data=data, data_samples=samples)
     if "data" in r:
-        t = Table(title="SFT data (train split, sampled)")
-        for c in ("file", "records", "zero-loss", "median loss tok", "<=2-word replies", "placeholders"):
+        t = Table(title=f"Chat data audit ({samples} random records per file)")
+        for c in ("file", "records", "bad roles", "zero target", "truncated", "artifacts", "top-10 openings"):
             t.add_column(c)
-        for k, v in r["data"].items():
-            if k.startswith("_"):
-                continue
-            t.add_row(k, f"{v['records']:,}", f"{v['zero_loss_frac']:.1%}", str(v["median_loss_tokens"]),
-                      f"{v['short_reply_frac']:.1%}", f"{v['placeholder_frac']:.1%}")
+        for k, v in r["data"]["files"].items():
+            s = max(1, v["sampled"])
+            t.add_row(k, f"{v['records']:,}", f"{v['bad_roles'] / s:.1%}", f"{v['zero_target_rate']:.1%}",
+                      f"{v['truncated_target_rate']:.1%}", escape(str(v["artifacts"])[:60]),
+                      f"{v['top10_opening_share']:.0%}")
         log(t)
-        pb = r["data"].get("_pretrain_bin")
-        if pb:
-            log(f"pretrain.bin: {pb['tokens']:,} tokens" + ("  [red]STALE: pretrain.jsonl is newer[/red]" if pb["stale"] else ""))
-    t = Table(title="Checkpoints (held-out val loss on assistant tokens; probes)")
-    for c in ("checkpoint", "params", "pipeline", "friendly", "info", "math", "code", "empty", "p(stop@1)", "distinct-2"):
+        pb = r.get("pretrain_bin", {})
+        if pb.get("exists"):
+            log(f"pretrain.bin: {pb['tokens']:,} tokens, _comma_ x{pb['_comma_occurrences']}, "
+                + ("[red]STALE: " + "; ".join(pb["stale_reasons"]) + "[/red]" if pb["stale"] else "[green]fresh[/green]"))
+    t = Table(title="Checkpoints: held-out assistant loss per task + raw behaviour (min_new_tokens=0)")
+    for c in ("checkpoint", "params", "mechanics", "friendly", "info", "math", "code", "reason",
+              "empty", "p(stop@1)", "distinct-2"):
         t.add_column(c)
     for name, e in r["checkpoints"].items():
-        if "pipeline" not in e:
-            t.add_row(name, f"{e['params'] / 1e6:.1f}M", f"[red]{e.get('error')}[/red]", *[""] * 7)
+        if "mechanics" not in e:
+            t.add_row(name, f"{e['params'] / 1e6:.1f}M", f"[red]{e.get('error')}[/red]", *[""] * 8)
             continue
-        pl = e["pipeline"]
-        ok = all(pl[k] for k in ("mask_only_assistant", "label_shift", "causal_ok", "kv_cache_ok"))
-        tl = e["task_loss_val"]
+        mc = e["mechanics"]
+        ok = (mc["vocab_match"] and mc["label_shift_ok"] and mc["assistant_only_mask_ok"]
+              and mc["causal_max_diff_before_change"] < 1e-3 and mc["kv_cache_max_diff"] < 5e-2)
+        sl = e["sft_val_loss"]
         b = e.get("heldout") or e["probes"]
-        t.add_row(name, f"{e['params'] / 1e6:.1f}M", "[green]ok[/green]" if ok else f"[red]{pl}[/red]",
-                  *[f"{tl.get(k, float('nan')):.3f}" for k in ("friendly", "information", "math", "code")],
+        t.add_row(name, f"{e['params'] / 1e6:.1f}M", "[green]ok[/green]" if ok else "[red]FAIL[/red]",
+                  *[f"{sl.get(k, float('nan')):.3f}" for k in ("friendly", "information", "math", "code", "reasoning")],
                   f"{b['empty_rate']:.0%}", f"{b['mean_first_token_stop_prob']:.4f}", f"{b['distinct2']:.2f}")
     log(t)
-    from rich.markup import escape
     for name, e in r["checkpoints"].items():
         if "probes" in e:
-            log(f"[bold]{name}[/bold]")
+            log(f"[bold]{name}[/bold]  lstm: {e.get('lstm')}")
             for row in e["probes"]["samples"]:
-                log(f"  [dim]{escape(row['prompt'])}[/dim] → {escape(row['reply'][:120])}")
+                log(f"  [dim]{escape(row['prompt'])}[/dim] -> {escape(row['reply'][:120])}")
     log(f"[dim]full report: {r['_path']}[/dim]")

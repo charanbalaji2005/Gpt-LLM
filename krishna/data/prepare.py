@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from pathlib import Path
 from collections import Counter, defaultdict
 
 from krishna.config import PROCESSED_DIR, RAW_DIR
 from krishna.data.adapters import iter_dataset_files, iter_file_records
-from krishna.data.cleaning import (ContaminationChecker, MinHashDeduper, detect_script, has_placeholder,
+from krishna.data.cleaning import (ContaminationChecker, MinHashDeduper, detect_script, fix_tokenized_spacing,
+                                   has_placeholder,
                                    normalize,
                                    quality_score, scrub_pii)
 from krishna.data.kaggle_engine import is_eval_only
@@ -20,6 +23,35 @@ from krishna.data.kaggle_engine import is_eval_only
 CATEGORY_TO_TASK = {"pretrain": "pretrain", "friendly": "friendly", "information": "information",
                     "instruction": "information", "math": "math", "code": "code", "dsa": "dsa",
                     "reasoning": "reasoning", "multilingual": "friendly", "emotion": "friendly"}
+
+
+# Per-source decisions from the 2026-12-02 data audit (200+ sampled records per file). Raw data is never
+# deleted; a source is excluded or re-labelled here so the decision is visible, reversible and versioned.
+SOURCE_POLICY: dict[str, dict] = {
+    "marawanxmamdouh/dialogsum": {"exclude": "dialogue -> third-person summary; not a conversation"},
+    "mikedoes/open-pii-masking-500k-ai4privacy": {"exclude": "PII-masking task, not conversation"},
+    "seerror/seerie-scam-safety-conversations-india": {
+        "exclude": "helpline scripts were 13% of friendly SFT and pulled replies toward 'scam' topics"},
+    "thedevastator/alpaca-instructions-word-level-classification": {
+        "task": "information", "why": "general Alpaca instructions, mis-filed under code"},
+    "elindbergs/python-train": {"user_prefix": "Write a Python function for this description:\n",
+                                "why": "user turn is a bare docstring; without an instruction the router and "
+                                       "model learned that any short phrase is a code request"},
+    "elindbergs/python-test": {"user_prefix": "Write a Python function for this description:\n"},
+}
+
+
+def _apply_policy(rec: dict, source: str, task: str) -> tuple[dict | None, str]:
+    pol = SOURCE_POLICY.get(source, {})
+    if "exclude" in pol:
+        return None, task
+    if rec.get("type") == "chat" and pol.get("user_prefix") and rec["messages"] \
+            and rec["messages"][0]["role"] == "user":
+        rec["messages"][0]["content"] = pol["user_prefix"] + rec["messages"][0]["content"]
+    return rec, pol.get("task", task)
+
+
+_ONLY_PUNCT = re.compile(r"^[\W_]*$")
 
 
 def _split_for(key: str, val_frac=0.01, test_frac=0.01) -> str:
@@ -31,7 +63,7 @@ def _clean_record(rec: dict) -> dict | None:
     if rec["type"] == "chat":
         msgs = []
         for m in rec["messages"]:
-            c = scrub_pii(normalize(m["content"]))
+            c = fix_tokenized_spacing(scrub_pii(normalize(m["content"])))
             if not c:
                 return None
             msgs.append({"role": m["role"], "content": c[:4000]})
@@ -39,6 +71,8 @@ def _clean_record(rec: dict) -> dict | None:
             return None
         if any(has_placeholder(m["content"]) for m in msgs):     # e.g. SVAMP 'number0' left unresolved
             return None
+        if any(m["role"] == "assistant" and _ONLY_PUNCT.match(m["content"]) for m in msgs):
+            return None                                           # '.', '...', '?' are not replies
         rec["messages"] = msgs
         if rec.get("context"):
             rec["context"] = scrub_pii(normalize(rec["context"]))[:6000]
@@ -62,15 +96,21 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
             append: bool = False) -> dict:
     """only: dataset refs ("owner/name") to process; append: add to the existing processed files
     instead of rewriting them (use with `only` to add newly supported datasets without a full rerun)."""
+    import shutil
     out_files: dict[tuple[str, str], object] = {}
     stats: dict = {"records": Counter(), "dropped": Counter(), "lang": Counter(), "chars": Counter(),
                    "per_source": defaultdict(int)}
     dedup = MinHashDeduper()
+    # A full run writes to a staging directory and swaps it in only when complete: training and
+    # diagnostics never see half-written files (audit 2026-12-02: a reader hit a truncated JSON line).
+    out_dir = PROCESSED_DIR if append else PROCESSED_DIR.with_name(PROCESSED_DIR.name + ".staging")
+    if not append and out_dir.exists():
+        shutil.rmtree(out_dir)
 
     def writer(split: str, name: str):
         key = (split, name)
         if key not in out_files:
-            p = PROCESSED_DIR / split / f"{name}.jsonl"
+            p = out_dir / split / f"{name}.jsonl"
             p.parent.mkdir(parents=True, exist_ok=True)
             out_files[key] = open(p, "a" if append else "w", encoding="utf-8")
         return out_files[key]
@@ -84,10 +124,17 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
             source = ds_dir.name.replace("__", "/")
             if only and source not in only:
                 continue
+            if "exclude" in SOURCE_POLICY.get(source, {}):
+                log(f"  {category:12s} {source}  [excluded: {SOURCE_POLICY[source]['exclude']}]")
+                continue
             for f in iter_dataset_files(ds_dir):
                 eval_file = is_eval_only(source) and "test" in f.name.lower()
                 log(f"  {category:12s} {source} :: {f.name}{'  [held-out test]' if eval_file else ''}")
                 for rec in iter_file_records(f, category, limit=max_records_per_file):
+                    rec, rec_task = _apply_policy(rec, source, task)
+                    if rec is None:
+                        stats["dropped"]["excluded_source"] += 1
+                        continue
                     rec = _clean_record(rec)
                     if rec is None:
                         stats["dropped"]["quality"] += 1
@@ -100,13 +147,13 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
                     split = "test" if eval_file else _split_for(text)
                     if rec["type"] == "label":
                         name = "aux_emotion"
-                    elif rec["type"] == "text" or task == "pretrain":
+                    elif rec["type"] == "text" or rec_task == "pretrain":
                         if rec["type"] == "chat":   # chat inside a pretrain dataset -> plain text
                             rec = {"type": "text", "text": text, "source": source, "lang": rec["lang"]}
                         name = "pretrain"
                     else:
-                        rec["task"] = task
-                        name = f"chat_{task}"
+                        rec["task"] = rec_task
+                        name = f"chat_{rec_task}"
                     writer(split, name).write(json.dumps(rec, ensure_ascii=False) + "\n")
                     stats["records"][f"{split}/{name}"] += 1
                     stats["lang"][rec["lang"]] += 1
@@ -115,17 +162,28 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
     for fh in out_files.values():
         fh.close()
 
-    removed = remove_contamination(log)
+    removed = remove_contamination(log, out_dir)
     stats["dropped"]["contaminated"] = removed
     stats["est_tokens"] = {k: int(v / 3.8) for k, v in stats["chars"].items()}  # rough, before tokenizer
+    stats["source_policy"] = SOURCE_POLICY
+    stats["max_records_per_file"] = max_records_per_file
     stats = {k: dict(v) if isinstance(v, (Counter, defaultdict)) else v for k, v in stats.items()}
-    (PROCESSED_DIR / ("stats_append.json" if append else "stats.json")).write_text(json.dumps(stats, indent=2),
-                                                                                 encoding="utf-8")
+    (out_dir / ("stats_append.json" if append else "stats.json")).write_text(json.dumps(stats, indent=2),
+                                                                           encoding="utf-8")
+    if not append:                     # swap in the finished data; keep exactly one previous version
+        prev = PROCESSED_DIR.with_name(PROCESSED_DIR.name + ".prev")
+        if prev.exists():
+            shutil.rmtree(prev)
+        if PROCESSED_DIR.exists():
+            PROCESSED_DIR.rename(prev)
+        out_dir.rename(PROCESSED_DIR)
+        log(f"  processed data swapped in; previous version kept at {prev}")
     return stats
 
 
-def remove_contamination(log=print) -> int:
-    test_dir = PROCESSED_DIR / "test"
+def remove_contamination(log=print, base: Path | None = None) -> int:
+    base = base or PROCESSED_DIR
+    test_dir = base / "test"
     if not test_dir.exists():
         return 0
     texts = []
@@ -134,7 +192,7 @@ def remove_contamination(log=print) -> int:
             texts.extend(_record_text(json.loads(l)) for l in fh)
     checker = ContaminationChecker(texts)
     removed = 0
-    for f in (PROCESSED_DIR / "train").glob("*.jsonl"):
+    for f in (base / "train").glob("*.jsonl"):
         tmp = f.with_suffix(".tmp")
         with open(f, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
             for line in src:

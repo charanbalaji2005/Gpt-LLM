@@ -80,17 +80,23 @@ class InfiniteWeightedSampler(Sampler):
 def save_checkpoint(path: Path, model, opt, scaler, step, tc: TrainConfig, stage: str, best: float):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
+    from krishna.tokenizer.bpe import tokenizer_fingerprint
     torch.save({"config": model.cfg.to_dict(), "model": model.state_dict(), "optimizer": opt.state_dict(),
                 "scaler": scaler.state_dict() if scaler else None, "step": step, "train_config": asdict(tc),
                 "stage": stage, "best_val": best, "rng": {"py": random.getstate(), "np": np.random.get_state(),
                                                          "torch": torch.get_rng_state()},
-                "extra": {"stage": stage, "step": step}}, tmp)
+                "extra": {"stage": stage, "step": step, "tokenizer_fp": tokenizer_fingerprint()}}, tmp)
     tmp.replace(path)  # atomic write: a crash mid-save never corrupts the last good checkpoint
 
 
 def load_or_init(model_cfg: ModelConfig, init_from: Path | None, device) -> FriendLM:
     if init_from and Path(init_from).exists():
-        model, _ = FriendLM.load(init_from, device)
+        model, extra = FriendLM.load(init_from, device)
+        from krishna.tokenizer.bpe import tokenizer_fingerprint
+        fp, cur = extra.get("tokenizer_fp"), tokenizer_fingerprint()
+        if fp and cur and fp != cur:
+            raise ValueError(f"{init_from} was trained with a different tokenizer (fingerprint {fp}, current "
+                             f"{cur}); same vocab size does not mean same token ids. Retrain the previous stage.")
         if model.cfg.vocab_size != model_cfg.vocab_size:
             # would crash on the GPU with "srcIndex < srcSelectDimSize" (token id past the embedding table)
             raise ValueError(f"{init_from} has a {model.cfg.vocab_size}-token vocabulary but the current tokenizer "
@@ -186,6 +192,11 @@ class Trainer:
         self.model.train()
         it = iter(dl)
         t0, tokens_seen, hist = time.time(), 0, []
+        nonpad_seen, task_tokens, grad_norm = 0, {}, float("nan")
+        from krishna.config import TASKS
+        pad_id = getattr(train_ds, "tok", None).pad_id if hasattr(train_ds, "tok") else None
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
         status = "finished"
 
         def table():
@@ -209,10 +220,17 @@ class Trainer:
                         g["lr"] = lr_at(self.step, tc)
                     batches = [next(it) for _ in range(tc.grad_accum)]
                     step_loss = self._accumulate(batches)
-                    tokens_seen += sum(int(b["loss_mask"].sum()) for b in batches)
+                    for b in batches:                     # actual consumption, not steps x batch x seq
+                        tokens_seen += int(b["loss_mask"].sum())
+                        nonpad_seen += int((b["input_ids"] != pad_id).sum()) if pad_id is not None \
+                            else b["input_ids"].numel()
+                        if b["task_ids"] is not None:
+                            per = b["loss_mask"].sum(1)
+                            for tid, n in zip(b["task_ids"].tolist(), per.tolist()):
+                                task_tokens[TASKS[tid]] = task_tokens.get(TASKS[tid], 0) + int(n)
                     if self.scaler:
                         self.scaler.unscale_(self.opt)
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip))
                     if self.scaler:
                         self.scaler.step(self.opt); self.scaler.update()
                     else:
@@ -221,8 +239,10 @@ class Trainer:
                     self.step += 1
                     hist.append(step_loss)
                     if self.step % 10 == 0:
+                        vram = torch.cuda.max_memory_allocated() / 1e9 if self.device.type == "cuda" else 0.0
                         tracking.log_metrics(run, self.step, train_loss=step_loss, lr=lr_at(self.step, tc),
-                                             tok_per_s=tokens_seen / (time.time() - t0))
+                                             tok_per_s=tokens_seen / (time.time() - t0), grad_norm=grad_norm,
+                                             sup_tokens=tokens_seen, nonpad_tokens=nonpad_seen, peak_vram_gb=vram)
                     if vl and (self.step % tc.eval_every == 0 or self.step == tc.max_steps):
                         v = self.evaluate(vl)
                         tracking.log_metrics(run, self.step, val_loss=v, val_ppl=math.exp(min(20, v)))
@@ -242,6 +262,18 @@ class Trainer:
             status = "failed"
             raise
         finally:
+            summary = {"sup_tokens": tokens_seen, "nonpad_tokens": nonpad_seen, "steps": self.step,
+                       "seconds": round(time.time() - t0, 1), "best_val": self.best_val,
+                       "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3)
+                       if self.device.type == "cuda" else 0.0, "task_sup_tokens": task_tokens}
+            if getattr(train_ds, "replaced", None) is not None:
+                summary["replaced_empty_samples"] = train_ds.replaced
+            tracking.log_metrics(run, self.step, **{k: v for k, v in summary.items()
+                                                    if isinstance(v, (int, float))})
+            for t, n in task_tokens.items():
+                tracking.log_metrics(run, self.step, **{f"sup_tokens_{t}": n})
+            log(f"run summary: {summary}")
+            self.summary = summary
             tracking.finish_run(run, status)
         if not (self.out_dir / "best.pt").exists():
             self.model.save(self.out_dir / "best.pt", {"stage": self.stage, "step": self.step})
@@ -249,71 +281,168 @@ class Trainer:
 
 
 # ---------------------------------------------------------------- memory stage (Transformer + LSTM, TBPTT)
+def _conv_turns(tok, conv: dict, seq_len: int):
+    """Yield (ids, mask) per user->assistant exchange; each turn is fitted so its reply survives."""
+    from krishna.training.data import fit_chat
+    msgs = conv["messages"]
+    task = conv.get("task", "friendly")
+    last_user = max((k for k, m in enumerate(msgs) if m["role"] == "user"), default=-1)
+    for i in range(0, len(msgs) - 1):
+        if msgs[i]["role"] != "user" or msgs[i + 1]["role"] != "assistant":
+            continue
+        ctx = conv.get("context") if i == last_user else None
+        yield fit_chat(tok, [msgs[i], msgs[i + 1]], task, ctx, seq_len)
+
+
+@torch.no_grad()
+def memory_validation(model, tok, convs: list[dict], seq_len: int, device) -> dict:
+    """Held-out multi-turn loss on turns >= 2 WITH the carried LSTM state vs with a reset state.
+    memory_gain > 0 means the memory helps; the stage only saves best.pt if it does not hurt."""
+    model.eval()
+    dtype = amp_dtype(device)
+    tot_with = tot_reset = 0.0
+    n_tok = 0
+    for conv in convs:
+        state = model.memory.init_state(1, device)
+        tid = torch.tensor([TASK_INDEX.get(conv.get("task", "friendly"), 0)], device=device)
+        for k, (ids, mask) in enumerate(_conv_turns(tok, conv, seq_len)):
+            m_sum = sum(mask[1:])
+            x = torch.tensor(ids[:-1], device=device)[None]
+            y = torch.tensor(ids[1:], device=device)[None]
+            m = torch.tensor(mask[1:], device=device)[None]
+            with (torch.autocast("cuda", dtype=dtype) if dtype else torch.autocast("cpu", enabled=False)):
+                out = model(x, targets=y, loss_mask=m, task_ids=tid, mem_state=state, return_hidden=True)
+                if k >= 1 and m_sum:
+                    zero = model.memory.init_state(1, device)
+                    ref = model(x, targets=y, loss_mask=m, task_ids=tid, mem_state=zero)["loss"].item()
+                    tot_with += out["loss"].item() * m_sum
+                    tot_reset += ref * m_sum
+                    n_tok += m_sum
+            state = model.memory.update(out["hidden"].float(), torch.ones_like(x, dtype=torch.bool), state)
+    model.train()
+    if not n_tok:
+        return {"tokens": 0}
+    w, r = tot_with / n_tok, tot_reset / n_tok
+    return {"tokens": n_tok, "loss_with_memory": round(w, 4), "loss_reset_memory": round(r, 4),
+            "memory_gain": round(r - w, 4)}
+
+
 def train_memory(model: FriendLM, tok, conversations, tc: TrainConfig, device, out_dir: Path, log=print,
-                 replay=None) -> int:
+                 replay=None, val_conversations=None) -> int:
     """Joint training on multi-turn chats. For each conversation:
     turn k is encoded with the memory state from turns < k; loss on the reply;
     then the LSTM is updated from that turn's hidden states. Gradients flow
-    through up to `tbptt` turns (truncated back-propagation through time)."""
+    through up to `tbptt` turns (truncated back-propagation through time).
+
+    Audit 2026-12-02:
+      * backbone FROZEN by default (backbone_lr_mult=0): the LSTM learns to help the fixed language
+        model instead of the language model drifting toward the few multi-turn chats;
+      * every turn is fitted with fit_chat (long user turns used to cut the reply off -> loss exactly 0.0);
+        turns without supervised tokens are skipped and counted, never back-propagated;
+      * the logged loss is the mean over the last 10 conversations (it used to be ONE conversation's);
+      * a held-out memory_validation decides whether best.pt is written."""
     assert model.memory is not None, "model was built with use_lstm_memory=False"
     tbptt = tc.extra.get("tbptt", 4)
-    # Anti-forgetting (audit finding): this stage used to fine-tune EVERY weight at full LR on the few
-    # multi-turn chats only, so the whole model collapsed onto them ("Nice, what did you build?").
-    # Now: backbone LR is scaled down, and single-turn SFT replay is mixed in.
-    mult = tc.extra.get("backbone_lr_mult", 0.1)
-    replay_ratio = tc.extra.get("replay_ratio", 0.5) if replay else 0.0
+    mult = tc.extra.get("backbone_lr_mult", 0.0)
+    replay_ratio = tc.extra.get("replay_ratio", 0.0 if mult == 0 else 0.5) if replay else 0.0
     replay = list(replay or [])
-    mem_p = [p for n, p in model.named_parameters() if n.startswith("memory.") and p.requires_grad]
-    bb_p = [p for n, p in model.named_parameters() if not n.startswith("memory.") and p.requires_grad]
-    opt = torch.optim.AdamW([{"params": mem_p, "mult": 1.0, "weight_decay": 0.0},
-                             {"params": bb_p, "mult": mult, "weight_decay": tc.weight_decay}],
-                            lr=tc.lr, betas=(0.9, 0.95), eps=1e-8)
-    log(f"memory stage: backbone lr x{mult}, replay ratio {replay_ratio:.2f} over {len(replay)} SFT records")
+    for n, p in model.named_parameters():
+        if not n.startswith("memory."):
+            p.requires_grad_(mult > 0)
+    mem_p = [p for n, p in model.named_parameters() if n.startswith("memory.")]
+    groups = [{"params": mem_p, "mult": 1.0, "weight_decay": 0.0}]
+    if mult > 0:
+        groups.append({"params": [p for n, p in model.named_parameters() if not n.startswith("memory.")],
+                       "mult": mult, "weight_decay": tc.weight_decay})
+    all_p = [p for g in groups for p in g["params"]]
+    opt = torch.optim.AdamW(groups, lr=tc.lr, betas=(0.9, 0.95), eps=1e-8)
+    trainable = sum(p.numel() for p in all_p)
+    bb = "FROZEN" if mult == 0 else "lr x" + str(mult)
+    log(f"memory stage: backbone {bb}, trainable params {trainable:,}, "
+        f"replay ratio {replay_ratio:.2f} over {len(replay)} records")
     dtype = amp_dtype(device)
-    run = tracking.start_run("memory", model.cfg.name, {"train": asdict(tc)})
-    model.train()
-    step, t0 = 0, time.time()
     convs = list(conversations)
     if not convs:
         raise ValueError("No multi-turn conversations found for memory training")
+    val = list(val_conversations or [])[:200]
+    before = memory_validation(model, tok, val, tc.seq_len, device) if val else {}
+    if before:
+        log(f"memory validation before: {before}")
+    run = tracking.start_run("memory", model.cfg.name, {"train": asdict(tc), "trainable_params": trainable})
+    model.train()
+    step, t0 = 0, time.time()
+    window: list[float] = []
+    skipped_turns = used_turns = sup_tokens = 0
+    empty_in_a_row = 0
+    status = "finished"
     try:
         while step < tc.max_steps:
+            if empty_in_a_row >= 1000:
+                raise ValueError("1000 conversations in a row had no supervised tokens after fitting to "
+                                 f"seq_len={tc.seq_len}: raise --seq or check the data/system prompt length")
             conv = random.choice(replay) if replay and random.random() < replay_ratio else random.choice(convs)
-            msgs = conv["messages"]
             state = model.memory.init_state(1, device)
             opt.zero_grad(set_to_none=True)
-            acc, n_turns = 0.0, 0
-            for i in range(0, len(msgs) - 1, 2):
-                user, reply = msgs[i], msgs[i + 1]
-                ids, mask = tok.encode_chat([user, reply], task=conv.get("task"), system=SYSTEM_PROMPT)
-                ids, mask = ids[: tc.seq_len + 1], mask[: tc.seq_len + 1]
+            acc, n_turns, pending = 0.0, 0, False
+            tid = torch.tensor([TASK_INDEX.get(conv.get("task", "friendly"), 0)], device=device)
+            for ids, mask in _conv_turns(tok, conv, tc.seq_len):
                 x = torch.tensor(ids[:-1], device=device)[None]
                 y = torch.tensor(ids[1:], device=device)[None]
                 m = torch.tensor(mask[1:], device=device)[None]
-                tid = torch.tensor([TASK_INDEX.get(conv.get("task", "friendly"), 0)], device=device)
+                m_sum = int(m.sum())
                 with (torch.autocast("cuda", dtype=dtype) if dtype else torch.autocast("cpu", enabled=False)):
                     out = model(x, targets=y, loss_mask=m, task_ids=tid, mem_state=state, return_hidden=True)
-                (out["loss"] / tbptt).backward(retain_graph=True)
-                acc += out["loss"].item()
-                n_turns += 1
-                turn_mask = (x != tok.pad_id)
-                state = model.memory.update(out["hidden"].float(), turn_mask, state)
-                if n_turns % tbptt == 0:            # truncate the graph
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
+                if m_sum:
+                    (out["loss"] / tbptt).backward(retain_graph=True)
+                    acc += out["loss"].item()
+                    n_turns += 1
+                    used_turns += 1
+                    sup_tokens += m_sum
+                    pending = True
+                else:
+                    skipped_turns += 1
+                state = model.memory.update(out["hidden"].float(), torch.ones_like(x, dtype=torch.bool), state)
+                if pending and n_turns % tbptt == 0:            # truncate the graph
+                    torch.nn.utils.clip_grad_norm_(all_p, tc.grad_clip)
                     for g in opt.param_groups:
                         g["lr"] = lr_at(step, tc) * g.get("mult", 1.0)
-                    opt.step(); opt.zero_grad(set_to_none=True)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    pending = False
                     state = (state[0].detach(), state[1].detach())
-            torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step, tc) * g.get("mult", 1.0)
-            opt.step()
+            if pending:
+                torch.nn.utils.clip_grad_norm_(all_p, tc.grad_clip)
+                for g in opt.param_groups:
+                    g["lr"] = lr_at(step, tc) * g.get("mult", 1.0)
+                opt.step()
+            if not n_turns:
+                empty_in_a_row += 1
+                continue                                  # no supervised turn: not a training step
+            empty_in_a_row = 0
             step += 1
+            window.append(acc / n_turns)
+            window = window[-10:]
             if step % 10 == 0:
-                tracking.log_metrics(run, step, memory_loss=acc / max(1, n_turns))
-                log(f"memory step {step}/{tc.max_steps}  loss/turn {acc / max(1, n_turns):.4f}  "
-                    f"{(time.time() - t0) / step:.2f}s/conv")
+                avg = sum(window) / len(window)
+                tracking.log_metrics(run, step, memory_loss=avg, sup_tokens=sup_tokens, skipped_turns=skipped_turns)
+                log(f"memory step {step}/{tc.max_steps}  loss/turn(avg10) {avg:.4f}  "
+                    f"turns used {used_turns} skipped {skipped_turns}  {(time.time() - t0) / step:.2f}s/conv")
+    except KeyboardInterrupt:
+        status = "interrupted"
     finally:
-        tracking.finish_run(run)
-        model.save(out_dir / "best.pt", {"stage": "memory", "step": step})
+        after = memory_validation(model, tok, val, tc.seq_len, device) if val else {}
+        if after:
+            log(f"memory validation after: {after}")
+            tracking.log_metrics(run, step, **{"val_" + k: v for k, v in after.items() if k != "tokens"})
+        gain_ok = (not after) or after.get("memory_gain", 0) >= 0
+        extra = {"stage": "memory", "step": step, "val_before": before, "val_after": after,
+                 "skipped_turns": skipped_turns, "used_turns": used_turns, "sup_tokens": sup_tokens,
+                 "backbone_frozen": mult == 0}
+        if gain_ok:
+            model.save(out_dir / "best.pt", extra)
+        else:
+            model.save(out_dir / "rejected.pt", extra)
+            log("[red]memory made held-out multi-turn loss WORSE: saved as rejected.pt, not best.pt[/red]")
+            status = "rejected"
+        tracking.finish_run(run, status)
     return run

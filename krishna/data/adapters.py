@@ -101,8 +101,87 @@ def fill_number_slots(row: dict) -> dict:
     return out
 
 
+_NP_ARRAY = re.compile(r"array\((\[.*?\])(?:,\s*dtype=\w+)?\)", re.S)
+
+
+def _parse_choices(v) -> list[tuple[str, str]]:
+    """Multiple-choice options as [(label, text)] from: list of dicts, {'label': [...], 'text': [...]}
+    or the NumPy repr pandas writes ("{'label': array(['A' 'B'], dtype=object), ...}")."""
+    if isinstance(v, str):
+        s = _NP_ARRAY.sub(r"\1", v.replace("\n", " "))
+        s = re.sub(r"'\s+'", "', '", s)                     # numpy repr has no commas between items
+        try:
+            v = ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return []
+    if isinstance(v, dict) and "label" in v and "text" in v:
+        labels = [str(l) for l in v["label"]]
+        if any(len(l) > 2 for l in labels):              # a Kaggle OpenBookQA copy repeats the texts as labels
+            labels = [chr(65 + i) for i in range(len(v["text"]))]
+        return list(zip(labels, (str(t) for t in v["text"])))
+    if isinstance(v, list):
+        return [(str(c.get("label", "")), str(c.get("text", ""))) for c in v if isinstance(c, dict)]
+    return []
+
+
+def _yes_no(v) -> str | None:
+    s = str(v).strip().lower()
+    return "Yes" if s in ("true", "yes", "1") else "No" if s in ("false", "no", "0") else None
+
+
+def reasoning_record(row: dict) -> dict | None:
+    """Reasoning data WITH the dataset's own explanations (audit: chat_reasoning held only bare
+    'True'/'False' targets, which teach a label, not reasoning). Nothing is generated here: replies are
+    assembled from human-written fields (StrategyQA `facts`, OpenBookQA `fact1`)."""
+    cols = {k.lower().strip(): k for k in row}
+    get = lambda name: row.get(cols[name]) if name in cols else None  # noqa: E731
+    # StrategyQA: implicit multi-hop yes/no question + supporting facts
+    if "question" in cols and "answer" in cols and "facts" in cols:
+        yn = _yes_no(get("answer"))
+        facts = get("facts")
+        if isinstance(facts, str):
+            try:
+                facts = ast.literal_eval(facts)
+            except (ValueError, SyntaxError):
+                facts = [facts]
+        facts = [str(f).strip().rstrip(".") + "." for f in (facts or []) if str(f).strip()]
+        if yn is None or not facts:
+            return None
+        reply = " ".join(facts) + f" So the answer is {yn.lower()}."
+        return {"type": "chat", "messages": [{"role": "user", "content": str(get("question")).strip()},
+                                             {"role": "assistant", "content": reply}]}
+    # OpenBookQA / CommonsenseQA / ARC: multiple choice with an answer key
+    if "answerkey" in cols and ("choices" in cols or "question" in cols):
+        key = str(get("answerkey") or "").strip()
+        q = get("question_stem") or get("question")
+        if isinstance(q, str) and q.strip().startswith("{"):
+            try:
+                q = ast.literal_eval(q)
+            except (ValueError, SyntaxError):
+                pass
+        choices = _parse_choices(get("choices")) if "choices" in cols else []
+        if isinstance(q, dict):
+            choices = choices or _parse_choices(q.get("choices"))
+            q = q.get("stem") or q.get("question")
+        if not key or not q or not choices:
+            return None
+        ans = dict(choices).get(key)
+        if ans is None:
+            return None
+        opts = "\n".join(f"{l}) {t}" for l, t in choices)
+        fact = str(get("fact1") or "").strip()
+        reply = (fact[0].upper() + fact[1:].rstrip(".") + f". So the answer is {key}) {ans}." if fact
+                 else f"The answer is {key}) {ans}.")
+        return {"type": "chat", "messages": [{"role": "user", "content": f"{str(q).strip()}\n{opts}"},
+                                             {"role": "assistant", "content": reply}]}
+    return None
+
+
 def row_to_record(row: dict) -> dict | None:
     row = fill_number_slots(row)
+    rec = reasoning_record(row)
+    if rec is not None:
+        return rec
     cols = {k.lower().strip(): k for k in row}
     get = lambda name: row.get(cols[name]) if name in cols else None  # noqa: E731
 
@@ -157,34 +236,137 @@ def row_to_record(row: dict) -> dict | None:
 
 
 # ---------------------------------------------------------------- readers (streaming)
+def _csv_has_ragged_rows(path: Path, sep: str, probe: int = 2000) -> bool:
+    """True if some data rows have MORE fields than the header (e.g. EmpatheticDialogues: listener rows
+    carry an extra distractor-candidates field). pandas on_bad_lines='skip' silently dropped those rows -
+    half of every ED conversation - which shifted user/assistant alternation (audit 2026-12-02)."""
+    import csv
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="") as f:
+            rd = csv.reader(f, delimiter=sep)
+            header = next(rd, [])
+            for i, row in enumerate(rd):
+                if len(row) > len(header):
+                    return True
+                if i >= probe:
+                    break
+    except (csv.Error, OSError):
+        return False
+    return False
+
+
 def _iter_csv(path: Path, sep=None) -> Iterator[dict]:
     import pandas as pd
     if sep is None:
         sep = "\t" if path.suffix.lower() == ".tsv" else ","
+    grouper = DialogGrouper()
+    if _csv_has_ragged_rows(path, sep):
+        # keep every row, drop only the surplus trailing fields (pandas' python engine also chokes on the
+        # stray quotes inside ED's distractor field, so use the stdlib csv reader here)
+        import csv
+        with open(path, encoding="utf-8", errors="replace", newline="") as f:
+            rd = csv.reader(f, delimiter=sep)
+            header = next(rd, [])
+            batch: list[dict] = []
+            for row in rd:
+                if not row:
+                    continue
+                batch.append(dict(zip(header, row[:len(header)] + [""] * (len(header) - len(row)))))
+                if len(batch) >= 5000:
+                    yield from grouper.feed(batch)
+                    batch = []
+            yield from grouper.feed(batch)
+        yield from grouper.flush()
+        return
     try:
         for chunk in pd.read_csv(path, sep=sep, chunksize=5000, dtype=str, on_bad_lines="skip",
                                  encoding_errors="replace", engine="python" if sep == "\t" else "c"):
-            yield from _maybe_grouped(chunk.fillna("").to_dict("records"))
+            yield from grouper.feed(chunk.fillna("").to_dict("records"))
     except Exception:
-        return
+        pass
+    yield from grouper.flush()
+
+
+SPEAKER_KEYS = ["speaker_idx", "speaker_id", "speaker", "author", "role", "from", "user_id"]
+ORDER_KEYS = ["utterance_idx", "turn_id", "turn", "utterance_id", "turn_idx", "message_idx"]
+
+
+class DialogGrouper:
+    """Ubuntu/EmpatheticDialogues-style CSVs store one utterance per row with a dialogue id column.
+
+    Fixes (audit 2026-12-02): rows used to be grouped per 5000-row pandas chunk, so any conversation
+    crossing a chunk boundary was split and its second half started on the LISTENER's turn (roles
+    swapped); utterance order and speaker ids were ignored. Now: groups persist across chunks (a
+    dialogue is emitted when its id changes, rows of one dialogue are contiguous in these files),
+    turns are sorted by the order column, and consecutive turns by the same speaker are merged so
+    alternation always follows real speaker changes. The first speaker becomes the user."""
+
+    def __init__(self):
+        self.cols = None
+        self.cur_id, self.rows = None, []
+        self.done: set[str] = set()
+
+    def _setup(self, row: dict):
+        cols = {k.lower().strip(): k for k in row}
+        gk = next((cols[g] for g in GROUP_KEYS if g in cols), None)
+        tk = next((cols[t] for t in ("text", "utterance", "message") if t in cols), None)
+        sk = next((cols[s] for s in SPEAKER_KEYS if s in cols), None)
+        ok = next((cols[o] for o in ORDER_KEYS if o in cols), None)
+        self.cols = (gk, tk, sk, ok) if gk and tk else ()
+
+    def _emit(self) -> Iterator[dict]:
+        rows, self.rows = self.rows, []
+        if len(rows) < 2:
+            return
+        _, tk, sk, ok = self.cols
+        if ok:
+            def order(r):
+                try:
+                    return float(r[ok])
+                except (TypeError, ValueError):
+                    return 0.0
+            rows = sorted(rows, key=order)
+        turns: list[str] = []
+        prev = object()
+        for r in rows:
+            text = str(r[tk]).strip()
+            if not text:
+                continue
+            spk = r[sk] if sk else None
+            if sk and turns and spk == prev:
+                turns[-1] += " " + text           # same speaker twice in a row: one turn
+            else:
+                turns.append(text)
+            prev = spk
+        if len(turns) >= 2:
+            yield {"__dialog__": turns}
+
+    def feed(self, rows: list[dict]) -> Iterator[dict]:
+        if not rows:
+            return
+        if self.cols is None:
+            self._setup(rows[0])
+        if not self.cols:
+            yield from rows
+            return
+        gk = self.cols[0]
+        for r in rows:
+            gid = r[gk]
+            if gid != self.cur_id:
+                yield from self._emit()
+                self.cur_id = gid
+            self.rows.append(r)
+
+    def flush(self) -> Iterator[dict]:
+        if self.cols:
+            yield from self._emit()
 
 
 def _maybe_grouped(rows: list[dict]) -> Iterator[dict]:
-    """Ubuntu-style CSVs store one utterance per row with a dialogue id column."""
-    if not rows:
-        return
-    cols = {k.lower(): k for k in rows[0]}
-    gk = next((cols[g] for g in GROUP_KEYS if g in cols), None)
-    tk = next((cols[t] for t in ("text", "utterance", "message") if t in cols), None)
-    if gk and tk:
-        groups: dict[str, list[str]] = defaultdict(list)
-        for r in rows:
-            groups[r[gk]].append(r[tk])
-        for turns in groups.values():
-            if len(turns) >= 2:
-                yield {"__dialog__": turns}
-        return
-    yield from rows
+    """Group an in-memory list of utterance rows (kept for callers outside the CSV reader)."""
+    g = DialogGrouper()
+    yield from g.feed(rows)
+    yield from g.flush()
 
 
 def _iter_json(path: Path) -> Iterator[dict]:

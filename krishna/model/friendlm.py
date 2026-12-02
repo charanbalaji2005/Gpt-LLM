@@ -77,7 +77,10 @@ class FriendLM(nn.Module):
     def save(self, path: Path, extra: dict | None = None):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"config": self.cfg.to_dict(), "model": self.state_dict(), "extra": extra or {}}, path)
+        from krishna.tokenizer.bpe import tokenizer_fingerprint
+        extra = {**(extra or {})}
+        extra.setdefault("tokenizer_fp", tokenizer_fingerprint())
+        torch.save({"config": self.cfg.to_dict(), "model": self.state_dict(), "extra": extra}, path)
         try:  # safetensors copy for distribution (no pickle, safe to share)
             from safetensors.torch import save_model
             save_model(self, str(path.with_suffix(".safetensors")))

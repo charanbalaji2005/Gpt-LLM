@@ -42,6 +42,22 @@ def has_placeholder(text: str) -> bool:
     return bool(UNRESOLVED_PLACEHOLDER.search(text))
 
 
+# DailyDialog / Cornell / PersonaChat ship PRE-TOKENISED text: "hello , how are you ? i ' m fine ."
+# The model copied that spacing ("That ’ s great !"). Only prose with several such artefacts is touched,
+# never code (code legitimately contains " , " and " . ").
+_TOK_ARTEFACT = re.compile(r" [,.!?;:] | ['’] (?:s|m|re|ve|ll|d|t)\b| n['’]t\b")
+_CODE_HINT = re.compile(r"(\bdef |\bclass |\breturn\b|[{};]\s*$|^\s{4,}\S|\bimport\b|==|=>)", re.M)
+
+
+def fix_tokenized_spacing(text: str) -> str:
+    if len(_TOK_ARTEFACT.findall(text + " ")) < 2 or _CODE_HINT.search(text):
+        return text
+    text = re.sub(r" n(['’])t\b", r"n\1t", text)                 # do n't -> don't
+    text = re.sub(r" (['’]) ?(s|m|re|ve|ll|d|t)\b", r"\1\2", text)   # that ’ s -> that’s
+    text = re.sub(r" ([,.!?;:])(?=\s|$)", r"\1", text)              # hello , -> hello,
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
 def normalize(text: str, keep_newlines: bool = True) -> str:
     text = html.unescape(str(text))
     text = unicodedata.normalize("NFC", text)       # NFC keeps Indic scripts intact

@@ -15,9 +15,20 @@ from typing import Iterable
 from krishna.config import SPECIAL_TOKENS, TASK_TO_TOKEN, TOKENIZER_PATH
 
 
+def tokenizer_fingerprint(path: Path = TOKENIZER_PATH) -> str | None:
+    """Content hash of tokenizer.json. Two tokenizers with the same vocab SIZE can map ids to different
+    strings; a checkpoint is only valid with the tokenizer it was trained with."""
+    import hashlib
+    path = Path(path)
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
 class KrishnaTokenizer:
-    def __init__(self, tok):
+    def __init__(self, tok, fingerprint: str | None = None):
         self.tok = tok
+        self.fingerprint = fingerprint
         self.special = {t: tok.token_to_id(t) for t in SPECIAL_TOKENS}
         self.pad_id = self.special["<PAD>"]
         self.bos_id = self.special["<BOS>"]
@@ -46,7 +57,7 @@ class KrishnaTokenizer:
         from tokenizers import Tokenizer
         if not Path(path).exists():
             raise FileNotFoundError(f"No tokenizer at {path}. Run: friendlm tokenizer train")
-        return cls(Tokenizer.from_file(str(path)))
+        return cls(Tokenizer.from_file(str(path)), tokenizer_fingerprint(path))
 
     # ------------------------------------------------------------ basic API
     @property

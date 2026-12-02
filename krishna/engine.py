@@ -90,9 +90,14 @@ class KrishnaEngine:
         self.load_error = ""
         if self.ckpt and Path(self.ckpt).exists() and self.tok:
             from krishna.model.friendlm import FriendLM
-            self.model, _ = FriendLM.load(self.ckpt, self.device)
+            self.model, ck_extra = FriendLM.load(self.ckpt, self.device)
             self.model.eval()
-            if self.model.cfg.vocab_size != self.tok.vocab_size:
+            fp = ck_extra.get("tokenizer_fp")
+            if fp and self.tok.fingerprint and fp != self.tok.fingerprint:
+                self.load_error = (f"checkpoint {self.ckpt} was trained with a different tokenizer "
+                                   f"({fp} vs current {self.tok.fingerprint}). Running in tools-only mode.")
+                self.model = None
+            elif self.model.cfg.vocab_size != self.tok.vocab_size:
                 # token ids >= the model's vocab would index past its embedding table (CUDA device-side assert)
                 self.load_error = (f"checkpoint {self.ckpt} was trained with a {self.model.cfg.vocab_size}-token "
                                    f"vocabulary but the current tokenizer has {self.tok.vocab_size}. Retrain: "
@@ -393,9 +398,11 @@ class KrishnaEngine:
     def _update_lstm(self, query, reply, task):
         if self.model.memory is None or self.lstm_state is None:
             return
-        ids, _ = self.tok.encode_chat([{"role": "user", "content": query}, {"role": "assistant", "content": reply}],
-                                      task=task)
-        ids = ids[-self.model.cfg.max_seq_len:]
+        # identical to training (trainer._conv_turns): same template, system prompt and fitting
+        from krishna.training.data import fit_chat
+        ids, _ = fit_chat(self.tok, [{"role": "user", "content": query}, {"role": "assistant", "content": reply}],
+                          task, None, self.model.cfg.max_seq_len - 1)
+        ids = ids[:-1]
         x = torch.tensor(ids, device=self.device)[None]
         out = self.model(x, task_ids=torch.tensor([TASK_INDEX.get(task, 0)], device=self.device),
                          mem_state=self.lstm_state, return_hidden=True)

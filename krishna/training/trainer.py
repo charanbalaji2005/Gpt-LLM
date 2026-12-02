@@ -115,7 +115,16 @@ class Trainer:
         self.out_dir = out_dir or CKPT_DIR / f"{model.cfg.name}_{stage}"
         self.dtype = amp_dtype(device)
         self.scaler = torch.amp.GradScaler("cuda") if self.dtype == torch.float16 else None
-        self.opt = make_optimizer(model, tc, device)
+        opt_name, layer_decay = tc.extra.get("optimizer", "adamw"), tc.extra.get("layer_decay", 1.0)
+        if opt_name == "adamw" and layer_decay == 1.0:
+            self.opt = make_optimizer(model, tc, device)          # unchanged default path
+        else:
+            from krishna.training.optim import build_optimizer
+            self.opt = build_optimizer(model, opt_name, tc.lr, tc.weight_decay, device, layer_decay)
+        self.ema = None
+        if tc.extra.get("ema"):
+            from krishna.training.optim import EMA
+            self.ema = EMA(model, float(tc.extra["ema"]))
         self.micro_bs = tc.batch_size
         self.step, self.best_val = 0, float("inf")
         model.backbone.grad_checkpointing = tc.grad_checkpointing
@@ -145,6 +154,14 @@ class Trainer:
                              task_ids=b["task_ids"].to(d) if b["task_ids"] is not None else None)
         if "ponder" in out:
             self.last_ponder = float(out["ponder"])
+        extra = {}
+        if "mtp_loss" in out:
+            extra["mtp_loss"] = float(out["mtp_loss"])
+        if "moe" in out:
+            extra.update(moe_balance=out["moe"]["balance"], moe_zloss=out["moe"]["z_loss"],
+                         moe_entropy_min=min(out["moe"]["entropy"]), moe_dropped=max(out["moe"]["dropped_frac"]),
+                         moe_collapsed=float(out["moe"]["collapsed"]))
+        self.last_extra = extra
         if train and out.get("aux_loss") is not None:      # thinking has a cost; validation stays pure LM loss
             return out["loss"] + out["aux_loss"]
         return out["loss"]
@@ -221,8 +238,13 @@ class Trainer:
             with Live(table(), refresh_per_second=2, transient=False) as live:
                 while self.step < tc.max_steps:
                     for g in self.opt.param_groups:
-                        g["lr"] = lr_at(self.step, tc)
-                    batches = [next(it) for _ in range(tc.grad_accum)]
+                        g["lr"] = lr_at(self.step, tc) * g.get("lr_scale", 1.0)
+                    batches = []
+                    while len(batches) < tc.grad_accum:          # finite datasets: start a new epoch
+                        try:
+                            batches.append(next(it))
+                        except StopIteration:
+                            it = iter(dl)
                     step_loss = self._accumulate(batches)
                     for b in batches:                     # actual consumption, not steps x batch x seq
                         tokens_seen += int(b["loss_mask"].sum())
@@ -240,12 +262,16 @@ class Trainer:
                     else:
                         self.opt.step()
                     self.opt.zero_grad(set_to_none=True)
+                    if self.ema is not None:
+                        self.ema.update(self.model)
                     self.step += 1
                     hist.append(step_loss)
                     if self.step % 10 == 0:
                         vram = torch.cuda.max_memory_allocated() / 1e9 if self.device.type == "cuda" else 0.0
                         if getattr(self, "last_ponder", None) is not None:
                             tracking.log_metrics(run, self.step, ponder=self.last_ponder)
+                        if getattr(self, "last_extra", None):
+                            tracking.log_metrics(run, self.step, **self.last_extra)
                         tracking.log_metrics(run, self.step, train_loss=step_loss, lr=lr_at(self.step, tc),
                                              tok_per_s=tokens_seen / (time.time() - t0), grad_norm=grad_norm,
                                              sup_tokens=tokens_seen, nonpad_tokens=nonpad_seen, peak_vram_gb=vram)
@@ -255,6 +281,16 @@ class Trainer:
                         if v < self.best_val:
                             self.best_val = v
                             self.model.save(self.out_dir / "best.pt", {"stage": self.stage, "step": self.step, "val": v})
+                        if self.ema is not None:                     # EMA weights evaluated and kept separately
+                            live_model, self.model = self.model, self.ema.shadow
+                            ve = self.evaluate(vl)
+                            self.model = live_model
+                            self.model.train()
+                            tracking.log_metrics(run, self.step, val_loss_ema=ve)
+                            if ve < getattr(self, "best_val_ema", float("inf")):
+                                self.best_val_ema = ve
+                                self.ema.shadow.save(self.out_dir / "ema_best.pt",
+                                                     {"stage": self.stage, "step": self.step, "val": ve, "ema": True})
                     if self.step % tc.save_every == 0 or self.step == tc.max_steps:
                         save_checkpoint(self.out_dir / "last.pt", self.model, self.opt, self.scaler, self.step,
                                         tc, self.stage, self.best_val)

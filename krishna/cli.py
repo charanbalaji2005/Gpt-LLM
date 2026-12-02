@@ -321,7 +321,10 @@ def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum
                    seq: int = 256, device: str = "auto", grad_ckpt: bool = False, resume: bool = False,
                    set_: Optional[list[str]] = typer.Option(None, "--set", help="architecture override key=value, "
                                                             "e.g. --set mtp_depth=4 --set attn_type=mla"),
-                   out: Optional[str] = typer.Option(None, help="checkpoint dir name (default <size>_pretrain)")):
+                   out: Optional[str] = typer.Option(None, help="checkpoint dir name (default <size>_pretrain)"),
+                   optimizer: str = typer.Option("adamw", help="adamw | lion | adafactor | sgd"),
+                   layer_decay: float = typer.Option(1.0, help="layer-wise LR decay (1 = off)"),
+                   ema: float = typer.Option(0.0, help="EMA decay of weights, e.g. 0.999 (0 = off)")):
     """Stage 1: causal language modelling on general text, from random weights."""
     from krishna.training.data import PretrainDataset, build_pretrain_bin, pretrain_bin_is_stale
     from krishna.training.trainer import Trainer, set_seed
@@ -332,7 +335,9 @@ def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum
         if stale:          # the bin is a cache of processed JSONL + tokenizer: rebuild when either changed
             log(f"[yellow]{split}/pretrain.bin is stale ({'; '.join(why)}); rebuilding[/yellow]")
             build_pretrain_bin(tok, split, log)
-    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
+    opt_extra = {k: v for k, v in (("optimizer", optimizer), ("layer_decay", layer_decay), ("ema", ema))
+                 if (k, v) not in (("optimizer", "adamw"), ("layer_decay", 1.0), ("ema", 0.0))}
+    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt, **opt_extra)
     set_seed(tc.seed)
     overrides = _parse_sets(set_)
     model = FriendLM(_cfg(size, overrides)).to(dev)
@@ -351,13 +356,18 @@ def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int
               grad_ckpt: bool = False, resume: bool = False, no_task_tokens: bool = False,
               mix: str = typer.Option("tokens", help="tokens = 25/25/20/15/15 supervised-token targets; "
                                                      "alpha = old n^alpha record sampling"),
-              max_epochs: float = typer.Option(4.0, help="warn if a task would be repeated more than this")):
+              max_epochs: float = typer.Option(4.0, help="warn if a task would be repeated more than this"),
+              optimizer: str = typer.Option("adamw", help="adamw | lion | adafactor | sgd"),
+              layer_decay: float = typer.Option(1.0, help="layer-wise LR decay (1 = off)"),
+              ema: float = typer.Option(0.0, help="EMA decay of weights (0 = off)")):
     """Stage 2-3: multitask conversation / info / math / code training with assistant-only loss."""
     from krishna.training.data import ChatDataset
     from krishna.training.trainer import Trainer, load_or_init, set_seed
     tok, dev = _tok(), _device(device)
     init = init or C.CKPT_DIR / f"{size}_pretrain" / "best.pt"
-    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt)
+    opt_extra = {k: v for k, v in (("optimizer", optimizer), ("layer_decay", layer_decay), ("ema", ema))
+                 if (k, v) not in (("optimizer", "adamw"), ("layer_decay", 1.0), ("ema", 0.0))}
+    tc = _train_cfg(steps, batch, accum, lr, seq, grad_ckpt, **opt_extra)
     set_seed(tc.seed)
     model = load_or_init(_cfg(size), init, dev)
     log(f"init from {'[green]' + str(init) + '[/green]' if init.exists() else '[yellow]random (no pretrain ckpt)[/yellow]'}")
@@ -1554,7 +1564,7 @@ def train_mtp(size: str = "nano", depth: int = typer.Option(4, help="predict the
     the plain <size>_pretrain run with the SAME steps/batch/seq for an equal-budget comparison)."""
     train_pretrain(size=size, steps=steps, batch=batch, accum=accum, lr=lr, seq=seq, device=device,
                    grad_ckpt=grad_ckpt, resume=False, set_=[f"mtp_depth={depth}", f"mtp_weight={weight}"],
-                   out=f"{size}_pretrain_mtp{depth}")
+                   out=f"{size}_pretrain_mtp{depth}", optimizer="adamw", layer_decay=1.0, ema=0.0)
 
 
 def _ckpt_for(size: str, stages=("hcce", "brain", "memory", "sft")) -> Path:
@@ -1646,3 +1656,85 @@ def train_self_play(size: str = "nano", checkpoint: Optional[Path] = None, per_d
         for r in kept:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     log(f"added {len(kept)} verified records -> {f} (cap {max_synthetic_frac:.0%} of {real} real records)")
+
+
+@model_app.command("quantize")
+def model_quantize(checkpoint: Path, bits: int = typer.Option(8, help="8 or 4 (weight-only, per-group)"),
+                   group: int = 64, batches: int = 8, seq: int = 128, device: str = "auto"):
+    """Quantise a checkpoint's linear weights and MEASURE the quality cost on held-out text before saving."""
+    import torch
+    from krishna.model.friendlm import FriendLM
+    from krishna.model.quantize import compare, quantize_model
+    from krishna.training.data import PretrainDataset
+    dev = _device(device)
+    model, extra = FriendLM.load(checkpoint, dev)
+    q = quantize_model(model, bits, group)
+    ds = PretrainDataset("val", seq, 10_000)
+    torch.manual_seed(0)
+    xs = [torch.stack([torch.cat([ds[i]["input_ids"], ds[i]["targets"][-1:]]) for i in range(8)]).to(dev)
+          for _ in range(batches)]
+    r = compare(model, q, xs)
+    out = Path(checkpoint).with_name(f"int{bits}.pt")
+    torch.save({"config": model.cfg.to_dict(), "quantized": {"bits": bits, "group": group}, "model": q.state_dict(),
+                "extra": {**extra, "quant_report": r}}, out)
+    log(f"int{bits}: weights {r['bytes_ref'] / 1e6:.1f} MB -> {r['bytes_quant'] / 1e6:.1f} MB · held-out loss "
+        f"{r['loss_ref']} -> {r['loss_quant']} (delta {r['loss_delta']}) · KL {r['kl_nats']} · top-1 agreement "
+        f"{r['top1_agreement']:.1%} -> {out}")
+
+
+@model_app.command("export")
+def model_export(checkpoint: Path, fmt: str = typer.Option("safetensors", "--format",
+                                                           help="safetensors | torchscript | onnx | gguf | all"),
+                 out: Optional[Path] = None, seq: int = 64):
+    """Export with a manifest (sha256, tokenizer fingerprint, compatibility notes)."""
+    from krishna.model import export as X
+    from krishna.model.friendlm import FriendLM
+    model, extra = FriendLM.load(checkpoint, "cpu")
+    out = out or Path(checkpoint).parent / "export"
+    out.mkdir(parents=True, exist_ok=True)
+    files, notes = [], {}
+    fmts = ["safetensors", "torchscript", "onnx", "gguf"] if fmt == "all" else [fmt]
+    for f in fmts:
+        try:
+            if f == "safetensors":
+                from safetensors.torch import save_model
+                p = out / "model.safetensors"
+                save_model(model, str(p))
+                notes[f] = "full fidelity"
+            elif f == "torchscript":
+                p = X.export_torchscript(model, out / "model.ts.pt", seq)
+                notes[f] = "plain forward only (no KV cache / memory / brain conditioning)"
+            elif f == "onnx":
+                p = X.export_onnx(model, out / "model.onnx", seq)
+                notes[f] = "plain forward only; dynamic batch/sequence axes"
+            elif f == "gguf":
+                p = X.export_gguf(model, out / "model.gguf", _tok() if C.TOKENIZER_PATH.exists() else None)
+                notes[f] = "GGUF v3 container, architecture 'friendlm': NOT runnable by llama.cpp without porting"
+            else:
+                raise typer.BadParameter(f"unknown format {f}")
+            files.append(p)
+            log(f"[green]{f}[/green] -> {p}")
+        except RuntimeError as e:
+            notes[f] = f"failed: {e}"
+            log(f"[red]{f}: {e}[/red]")
+    log(f"manifest -> {X.write_manifest(out, model, files, extra.get('tokenizer_fp'), notes)}")
+
+
+@eval_app.command("calibration")
+def eval_calibration(checkpoint: Optional[Path] = None, size: str = "nano", n: int = 200, difficulty: int = 1,
+                     device: str = "auto"):
+    """ECE / Brier / selective accuracy of the model's own confidence on verifiable held-out tasks."""
+    from krishna.evaluation.calibration import evaluate_answer_confidence
+    from krishna.model.friendlm import FriendLM
+    path = checkpoint or _ckpt_for(size)
+    model, _ = FriendLM.load(path, _device(device))
+    r = evaluate_answer_confidence(model, _tok(), n=n, difficulty=difficulty)
+    log(f"{path}: accuracy {r['accuracy']:.1%} · mean confidence {r['mean_confidence']:.2f} · ECE {r['ece']} · "
+        f"Brier {r['brier']}")
+    t = Table(title="selective prediction (answer only above threshold)")
+    for c in ("threshold", "coverage", "accuracy"):
+        t.add_column(c)
+    for row in r["selective"]:
+        t.add_row(str(row["threshold"]), f"{row['coverage']:.0%}", "-" if row["accuracy"] is None else f"{row['accuracy']:.1%}")
+    log(t)
+    log(f"[dim]{r['note']}[/dim]")

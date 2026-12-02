@@ -103,3 +103,26 @@ def test_dataset_risk_labels_come_from_validator():
     assert {r["intent"] for r in te} <= HELD_OUT and not ({r["intent"] for r in tr} & HELD_OUT)
     assert all(r["actual_result"] is None and r["source"] == "template" for r in tr + te)
     assert all(validate(r["command"], r["shell"]).risk == r["risk"] for r in tr + te)
+
+
+@needs_shell
+def test_persistent_session_keeps_state_and_times_out(tmp_path):
+    from krishna.osie.session import PersistentShell
+    s = PersistentShell(SHELL, str(tmp_path))
+    try:
+        if SHELL == "powershell":
+            assert s.run("$friendlm_x = 41").ok
+            r = s.run("Write-Output ($friendlm_x + 1)")
+            assert r.output.strip() == "42" and r.ok
+            s.run("New-Item -ItemType Directory -Name sub | Out-Null; Set-Location sub")
+            assert s.run("(Get-Location).Path").output.strip().endswith("sub")
+            assert s.run("Get-Item does-not-exist").ok is False
+            t = s.run("Start-Sleep -Seconds 20", timeout=2)
+        else:
+            s.run("friendlm_x=41")
+            assert s.run("echo $((friendlm_x + 1))").output.strip() == "42"
+            t = s.run("sleep 20", timeout=2)
+        assert t.timed_out and s.proc is None
+        assert s.run("Write-Output ok" if SHELL == "powershell" else "echo ok").output.strip() == "ok"   # fresh session
+    finally:
+        s.close()

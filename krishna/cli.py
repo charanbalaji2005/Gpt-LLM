@@ -1738,3 +1738,221 @@ def eval_calibration(checkpoint: Optional[Path] = None, size: str = "nano", n: i
         t.add_row(str(row["threshold"]), f"{row['coverage']:.0%}", "-" if row["accuracy"] is None else f"{row['accuracy']:.1%}")
     log(t)
     log(f"[dim]{r['note']}[/dim]")
+
+
+# ====================================================================== KNB-V2 cognitive modules
+@train_app.command("contrastive")
+def train_contrastive_cmd(size: str = "nano", checkpoint: Optional[Path] = None,
+                          loss: str = typer.Option("infonce", help="infonce | triplet | supcon"), steps: int = 500,
+                          batch: int = 32, lr: float = 1e-3, train_backbone: bool = False, n_train: int = 20000,
+                          n_eval: int = 1000, device: str = "auto"):
+    """Contrastive sentence embeddings on the LM backbone; held-out retrieval Recall@k/MRR before and after."""
+    import torch
+    from krishna.brain import semantic as S
+    from krishna.model.friendlm import FriendLM
+    ck = checkpoint or _ckpt_for(size, ("sft", "memory", "pretrain"))
+    tok, dev = _tok(), _device(device)
+    model, _ = FriendLM.load(ck, dev)
+    enc = S.SemanticEncoder(model, tok).to(dev)
+    tr, te = S.load_pairs("train", n_train), S.load_pairs("test", n_eval, seed=1)
+    before = S.evaluate(enc, te)
+    S.train_contrastive(enc, tr, steps, batch, lr, loss, train_backbone, log=log)
+    after = S.evaluate(enc, te)
+    out = C.CKPT_DIR / f"{size}_semantic"
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save({"proj": enc.proj.state_dict(), "base": str(ck), "loss": loss, "eval": after}, out / "head.pt")
+    log(f"held-out retrieval before {before}\nafter  {after}\n-> {out / 'head.pt'}")
+
+
+@train_app.command("concepts")
+def train_concepts_cmd(size: str = "nano", checkpoint: Optional[Path] = None, steps: int = 600, device: str = "auto"):
+    """Concept engine on frozen LM representations; reports seen vs UNSEEN attribute-category pairs."""
+    import torch
+    from krishna.brain import concepts as CC
+    from krishna.brain.semantic import SemanticEncoder
+    from krishna.model.friendlm import FriendLM
+    ck = checkpoint or _ckpt_for(size, ("sft", "memory", "pretrain"))
+    model, _ = FriendLM.load(ck, "cpu" if device == "cpu" else _device(device))
+    enc = SemanticEncoder(model, _tok())
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    def encode(texts):                                      # frozen backbone, mean-pooled (no projection)
+        with torch.no_grad():
+            dev = next(model.parameters()).device
+            rows = [[enc.tok.bos_id] + enc.tok.encode(t)[:63] for t in texts]
+            L = max(map(len, rows))
+            ids = torch.full((len(rows), L), enc.tok.pad_id, dtype=torch.long)
+            for i, r in enumerate(rows):
+                ids[i, :len(r)] = torch.tensor(r)
+            h = model(ids.to(dev), return_hidden=True)["hidden"].float()
+            m = (ids.to(dev) != enc.tok.pad_id).float().unsqueeze(-1)
+            return ((h * m).sum(1) / m.sum(1)).cpu()
+    cm, ev = CC.train_concepts(encode, model.cfg.d_model, steps=steps)
+    out = C.CKPT_DIR / f"{size}_concepts"
+    out.mkdir(parents=True, exist_ok=True)
+    torch.save({"state": cm.state_dict(), "base": str(ck), "eval": ev}, out / "concepts.pt")
+    log(f"concept engine (synthetic concept world, frozen {ck}): {ev}")
+
+
+@train_app.command("causal")
+def train_causal_cmd(size: str = "nano", checkpoint: Optional[Path] = None, steps: int = 100, device: str = "auto"):
+    """RLVR on the causal environments only (invented variables: reasoning, not memorised facts)."""
+    from krishna.training.preference import train_rlvr
+    from krishna.training.reasoning_envs import CAUSAL
+    ck = checkpoint or _ckpt_for(size)
+    log(json.dumps(train_rlvr(ck, _tok(), _device(device), steps=steps, domains=CAUSAL, log=log), indent=1,
+                   default=str)[:2000])
+
+
+@train_app.command("world-model")
+def train_world_model_cmd(grid: int = 6, envs: int = 400, epochs: int = 15, eval_maps: int = 40):
+    """Grid-world neural world model: k-step prediction on unseen maps + goal-agent success (real env verified)."""
+    import torch
+    from krishna.brain import world_model as W
+    m = W.train_world_model(W.collect(envs, 25, grid), n=grid, epochs=epochs)
+    acc = W.rollout_accuracy(m, eval_maps, 5, grid)
+    solved = total = 0
+    for s in range(eval_maps):
+        env = W.GridWorld(grid, seed=90_000 + s)
+        if env.reachable():
+            total += 1
+            solved += W.GoalAgent(m).solve(env)["solved"]
+    out = C.CKPT_DIR / "world_model.pt"
+    torch.save({"state": m.state_dict(), "grid": grid, "eval": acc}, out)
+    log(f"open-loop prediction accuracy by step on unseen maps: {acc['step_acc']} (uncertainty {acc['uncertainty']})\n"
+        f"goal agent: {solved}/{total} unseen solvable maps solved -> {out}")
+
+
+kg_app = typer.Typer(no_args_is_help=True, help="Neural knowledge graph (provenance-tracked triples, GNNs)")
+app.add_typer(kg_app, name="kg")
+KG_DB = C.ROOT / "knowledge_graph.sqlite"
+
+
+@kg_app.command("extract")
+def kg_extract(file: Path, verified: bool = typer.Option(False, help="mark as verified (trusted source only)")):
+    """Pattern-based triple extraction from a text file; each triple keeps its sentence as provenance."""
+    from krishna.brain.graph import KnowledgeGraph, extract_triples
+    kg = KnowledgeGraph(KG_DB)
+    ts = extract_triples(file.read_text(encoding="utf-8", errors="replace"))
+    for s, p, o, sent in ts:
+        kg.add(s, p, o, f"{file.name}: {sent[:200]}", verified)
+    log(f"{len(ts)} triples from {file} ({'verified' if verified else 'unverified hypotheses'}) -> {KG_DB}")
+
+
+@kg_app.command("path")
+def kg_path(start: str, goal: str, hops: int = 3):
+    """Shortest verified multi-hop paths with provenance."""
+    from rich.markup import escape
+    from krishna.brain.graph import KnowledgeGraph, multi_hop
+    paths = multi_hop(KnowledgeGraph(KG_DB), start, goal, hops)
+    if not paths:
+        log("no verified path found")
+    for p in paths:
+        log(" -> ".join(f"{s} [{r}] {o}" for s, r, o, _ in p))
+        for *_, src in p:
+            log(f"   [dim]{escape(src)}[/dim]")
+
+
+@kg_app.command("train")
+def kg_train(kind: str = typer.Option("rgcn", help="rgcn | gcn | gat"), families: int = 60, epochs: int = 300):
+    """Link prediction on the synthetic family KG: held-out grandparent edges need multi-hop composition."""
+    from krishna.brain import graph as G
+    ents, rels, train, test = G.family_graph(families, seed=0)
+    m = G.train_link_prediction(train, len(ents), len(rels), epochs=epochs, kind=kind)
+    r = G.link_prediction_metrics(m, test, set(train) | set(test), len(ents))
+    chance = sum(1 / k for k in range(1, len(ents) + 1)) / len(ents)
+    log(f"{kind}: filtered MRR {r['mrr']} (chance {chance:.4f}), Hits@1 {r['hits@1']}, Hits@3 {r['hits@3']} "
+        f"on {r['n']} held-out composed edges")
+
+
+@app.command()
+def voice(file: Optional[Path] = typer.Option(None, help="16-bit PCM WAV to process"), respond: bool = True):
+    """Voice pipeline: from-scratch VAD on a WAV, optional PRETRAINED transcription, then FriendLM's reply."""
+    from krishna.brain import voice as A
+    comps = A.available_components()
+    log("optional components: " + ", ".join(f"{k} {'yes' if v else 'no'} ({A.OPTIONAL[k]})" for k, v in comps.items()))
+    if file is None:
+        return
+    x, sr = A.read_wav(file)
+    segs = A.EnergyVAD(sr).segments(x)
+    log(f"{file}: {len(x) / sr:.1f}s, speech segments (from-scratch VAD): {[(round(a / sr, 2), round(b / sr, 2)) for a, b in segs]}")
+    tr = A.transcribe(file)
+    log(tr)
+    if respond and "text" in tr and tr["text"]:
+        from krishna.engine import KrishnaEngine
+        log(f"[bold]friendlm ›[/bold] {KrishnaEngine(online=False).respond(tr['text']).text}")
+
+
+vision_app = typer.Typer(no_args_is_help=True, help="Optional visual processing (random-init encoders)")
+app.add_typer(vision_app, name="vision")
+
+
+@vision_app.command("train-clip")
+def vision_train_clip(data: Path = typer.Argument(..., help='JSONL of {"image": path, "text": caption}'),
+                      size: str = "nano", checkpoint: Optional[Path] = None, steps: int = 300, img: int = 64,
+                      encoder: str = "vit", device: str = "auto"):
+    """Image-text alignment: random-init ViT/CNN vs the frozen FriendLM text embedding; held-out retrieval acc."""
+    import random as _r
+    import torch
+    from krishna.brain import vision as V
+    from krishna.brain.semantic import SemanticEncoder
+    from krishna.model.friendlm import FriendLM
+    rows = [json.loads(l) for l in data.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if len(rows) < 10:
+        raise typer.BadParameter("need at least 10 image-caption pairs")
+    _r.Random(0).shuffle(rows)
+    n_te = max(2, len(rows) // 10)
+    te, tr = rows[:n_te], rows[n_te:]
+    dev = _device(device)
+    model, _ = FriendLM.load(checkpoint or _ckpt_for(size, ("sft", "memory", "pretrain")), dev)
+    txt = SemanticEncoder(model, _tok(), dim=128).to(dev)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    vis = (V.ViTEncoder(img, 8, 128, 4) if encoder == "vit" else V.CNNEncoder(128)).to(dev)
+    load = lambda rs: torch.stack([V.read_image(data.parent / r["image"], img) for r in rs]).to(dev)  # noqa: E731
+    opt = torch.optim.AdamW(list(vis.parameters()) + list(txt.proj.parameters()), lr=3e-4)
+    rng = _r.Random(0)
+    for step in range(steps):
+        b = [tr[rng.randrange(len(tr))] for _ in range(min(16, len(tr)))]
+        loss = V.clip_loss(vis(load(b))[:, 0], txt([r["text"] for r in b]))
+        opt.zero_grad(); loss.backward(); opt.step()
+    with torch.no_grad():
+        sim = torch.nn.functional.normalize(vis(load(te))[:, 0], dim=-1) @ txt([r["text"] for r in te]).T
+    acc = float((sim.argmax(1) == torch.arange(len(te), device=dev)).float().mean())
+    torch.save({"vision": vis.state_dict(), "text_proj": txt.proj.state_dict(), "encoder": encoder, "img": img},
+               C.CKPT_DIR / "vision_clip.pt")
+    log(f"held-out image->text retrieval acc@1 {acc:.1%} on {len(te)} pairs (chance {1 / len(te):.1%})")
+
+
+@app.command()
+def benchmark(checkpoint: Optional[Path] = None, size: str = "nano", prompts: int = 5, max_tokens: int = 64,
+              device: str = "auto"):
+    """Measured inference: time-to-first-token, tokens/s, peak VRAM for a checkpoint (greedy)."""
+    import torch
+    from krishna.inference.generate import GenConfig, generate
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
+    tok, dev = _tok(), _device(device)
+    ck = checkpoint or _ckpt_for(size, ("hcce", "brain", "memory", "sft", "pretrain"))
+    model, _ = FriendLM.load(ck, dev)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    qs = ["hello, how are you?", "what is a list in python?", "tell me a short story", "why is the sky blue?",
+          "what is 12 plus 7?"][:prompts]
+    rows = []
+    for q in qs:
+        ids, _ = tok.encode_chat([{"role": "user", "content": q}], task="friendly", system=SYSTEM_PROMPT,
+                                 add_generation_prompt=True)
+        _, st = generate(model, ids, {tok.end_turn_id, tok.eos_id},
+                         GenConfig(max_new_tokens=max_tokens, temperature=0.0, min_new_tokens=max_tokens),
+                         TASK_INDEX["friendly"])
+        rows.append(st)
+    t = Table(title=f"benchmark · {ck} · {dev}")
+    for c in ("prompt", "TTFT ms", "tokens", "tok/s"):
+        t.add_column(c)
+    for q, st in zip(qs, rows):
+        t.add_row(q, f"{st['ttft_s'] * 1000:.1f}", str(st["tokens"]), f"{st['tok_per_s']:.1f}")
+    log(t)
+    if dev.type == "cuda":
+        log(f"peak VRAM {torch.cuda.max_memory_allocated() / 1e9:.3f} GB")

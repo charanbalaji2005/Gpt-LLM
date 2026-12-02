@@ -16,3 +16,4 @@ kaggle.json
 reports/
 datasets/processed.*/
 prepare_v2.log
+logs/

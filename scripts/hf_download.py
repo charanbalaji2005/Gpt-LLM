@@ -18,6 +18,7 @@ from pathlib import Path
 from datasets import load_dataset
 
 RAW = Path(__file__).resolve().parents[1] / "datasets" / "raw"
+_RND = __import__("random").Random(0)
 SHARD = 40_000
 MAX_DOC_CHARS = 20_000
 
@@ -41,9 +42,47 @@ PLAN = {
     "gsm8k":        ("math", "openai/gsm8k", "main", "train", 10, "gsm8k"),
     "flan_slimorca": ("information", "Open-Orca/SlimOrca", None, "train", 150, "sharegpt"),
     # DailyDialog / PersonaChat: HF copies are legacy script datasets (unloadable); use the Kaggle copies.
+    # ---- added 2026-12-04 (user request). Capped samples: C: had 14 GB free. Shuffled streams (buffer + shard
+    # order) because these repos are concatenated by source and the first N rows would be one source only.
+    # Licences: SmolTalk / SmolTalk2 Apache-2.0, smollm-corpus ODC-By, Tulu-3 SFT mixture ODC-By (it contains
+    # subsets with their own terms), UltraFeedback MIT. All are partly SYNTHETIC (written by other LLMs): training
+    # on them uses no external weights or APIs, but say so in the paper.
+    "smoltalk_everyday":   ("friendly", "HuggingFaceTB/smoltalk", "everyday-conversations", "train", 50, "messages"),
+    "smoltalk_magpie":     ("instruction", "HuggingFaceTB/smoltalk", "smol-magpie-ultra", "train", 250, "messages",
+                            True),
+    "smoltalk2_everyday":  ("friendly", "HuggingFaceTB/smoltalk2", "SFT",
+                            "smoltalk_smollm3_everyday_conversations_no_think", 50, "messages"),
+    "smoltalk2_if":        ("instruction", "HuggingFaceTB/smoltalk2", "SFT",
+                            "tulu_3_sft_personas_instruction_following_no_think", 100, "messages", True),
+    "smollm_cosmopedia2":  ("pretrain", "HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train", 300, "text", True),
+    "smollm_fineweb_edu":  ("pretrain", "HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train", 300, "text",
+                            True),
+    # python-edu is not downloadable this way: it stores Software-Heritage blob ids, not code.
+    "tulu3_sft":           ("instruction", "allenai/tulu-3-sft-mixture", None, "train", 300, "messages", True),
+    # preference pairs -> datasets/preference/ (NOT raw/: prepare would treat them as plain SFT chats).
+    # Format read by `friendlm train preference --pairs`: {"prompt", "chosen", "rejected"}.
+    "ultrafeedback":       ("@preference", "openbmb/UltraFeedback", None, "train", 100, "ultrafeedback", True),
 }
 
 CHATML = re.compile(r"<\|im_start\|>(user|assistant)\n(.*?)<\|im_end\|>", re.S)
+THINK = re.compile(r"<think>.*?</think>\s*", re.S)
+
+
+def _ultrafeedback(ex: dict, rnd) -> dict | None:
+    """UltraFeedback binarisation (Zephyr recipe): chosen = highest overall_score, rejected = a random completion
+    with a strictly lower score. Ties / missing scores -> skipped."""
+    comps = [(c.get("overall_score"), (c.get("response") or "").strip()) for c in ex.get("completions") or []]
+    comps = [(s, r) for s, r in comps if isinstance(s, (int, float)) and r]
+    prompt = (ex.get("instruction") or "").strip()
+    if len(comps) < 2 or not prompt:
+        return None
+    best = max(comps, key=lambda c: c[0])
+    lower = [c for c in comps if c[0] < best[0] and c[1] != best[1]]
+    if not lower:
+        return None
+    rej = rnd.choice(lower)
+    return {"prompt": prompt, "chosen": best[1], "rejected": rej[1], "chosen_score": best[0],
+            "rejected_score": rej[0], "source": ex.get("source")}
 
 
 def to_record(kind: str, ex: dict) -> dict | None:
@@ -54,8 +93,13 @@ def to_record(kind: str, ex: dict) -> dict | None:
         t = ex.get("content") or ""
         return {"text": t[:MAX_DOC_CHARS]} if 100 < len(t) else None
     if kind == "messages":
-        msgs = [{"role": m["role"], "content": m["content"]} for m in ex.get("messages", []) if m.get("role") in ("user", "assistant")]
+        msgs = [{"role": m["role"], "content": THINK.sub("", m.get("content") or "").strip()}
+                for m in ex.get("messages", []) if m.get("role") in ("user", "assistant")]
+        if any(not m["content"] for m in msgs):            # e.g. a reply that was only a reasoning trace
+            return None
         return {"messages": msgs} if len(msgs) >= 2 else None
+    if kind == "ultrafeedback":
+        return _ultrafeedback(ex, _RND)
     if kind == "gsm8k":
         steps, _, final = (ex.get("answer") or "").partition("####")
         steps = re.sub(r"<<[^>]*>>", "", steps).strip()          # drop calculator annotations
@@ -89,8 +133,9 @@ def to_record(kind: str, ex: dict) -> dict | None:
 
 
 def download(name: str, scale: float) -> None:
-    cat, repo, cfg, split, mb, kind = PLAN[name]
-    out = RAW / cat / f"hf__{name}"
+    cat, repo, cfg, split, mb, kind = PLAN[name][:6]
+    shuffle = len(PLAN[name]) > 6 and PLAN[name][6]
+    out = (RAW.parent / cat[1:] if cat.startswith("@") else RAW / cat) / f"hf__{name}"
     if (out / ".done").exists():
         print(f"[skip] {name} already done")
         return
@@ -104,6 +149,8 @@ def download(name: str, scale: float) -> None:
             ds = load_dataset(repo, data_dir=cfg, split=split, streaming=True)
         else:
             ds = load_dataset(repo, cfg, split=split, streaming=True)
+        if shuffle:
+            ds = ds.shuffle(seed=0, buffer_size=10_000)
     except Exception as e:  # gated / renamed / offline
         print(f"[FAIL] {name}: {type(e).__name__}: {str(e)[:300]}", flush=True)
         return

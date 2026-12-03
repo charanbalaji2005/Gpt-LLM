@@ -22,7 +22,24 @@ from krishna.data.kaggle_engine import is_eval_only
 
 CATEGORY_TO_TASK = {"pretrain": "pretrain", "friendly": "friendly", "information": "information",
                     "instruction": "information", "math": "math", "code": "code", "dsa": "dsa",
-                    "reasoning": "reasoning", "multilingual": "friendly", "emotion": "friendly"}
+                    "reasoning": "reasoning", "multilingual": "friendly", "emotion": "friendly",
+                    # 2026-12-04: these fell through to "friendly" before; NLI/WiC/STS and WordNet/ConceptNet
+                    # questions are semantic reasoning, not small talk.
+                    "semantic": "reasoning", "concepts": "reasoning"}
+
+# Generic conversion of these raw copies was broken (audit 2026-12-04); scripts/build_cognitive_data.py converts
+# them into datasets/raw/<category>/cog__<name>/ instead, so the originals are excluded here (never deleted).
+_REPLACED_BY_COG = {
+    "stanfordu/stanford-natural-language-inference-corpus": "cog/snli (README was ingested as a chat record)",
+    "ceshine/multinli-nyu": "cog/multinli (TSV read as plain text: parse trees were trained on)",
+    "ayan78/stsbenchmark": "cog/stsb (headerless TSV -> 0 pairs; LICENSE ingested as text)",
+    "duketemon/wordnet-synonyms": "cog/wordnet_synonyms (0 records)",
+    "duketemon/antonyms-wordnet": "cog/wordnet_antonyms (0 records)",
+    "duketemon/hypernyms-wordnet": "cog/wordnet_hypernyms (0 records)",
+    "mathurinache/proofwriter": "cog/proofwriter (0 records)",
+    "va6573/meld-text-data": "cog/meld (adjacent utterances of different speakers paired as user/assistant)",
+    "thedevastator/social-i-qa-a-dataset-for-social-inquiry-questio": "cog/social_iqa (0 records)",
+}
 
 
 # Per-source decisions from the 2026-12-02 data audit (200+ sampled records per file). Raw data is never
@@ -44,6 +61,7 @@ SOURCE_POLICY: dict[str, dict] = {
                                 "why": "user turn is a bare docstring; without an instruction the router and "
                                        "model learned that any short phrase is a code request"},
     "elindbergs/python-test": {"user_prefix": "Write a Python function for this description:\n"},
+    **{src: {"exclude": f"replaced by {why}"} for src, why in _REPLACED_BY_COG.items()},
 }
 
 

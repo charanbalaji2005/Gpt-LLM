@@ -17,3 +17,4 @@ reports/
 datasets/processed.*/
 prepare_v2.log
 logs/
+datasets/eval/

@@ -1,0 +1,302 @@
+{
+  "version": "cognitive_v1",
+  "sources": {
+    "stsb": {
+      "name": "stsb",
+      "status": "ok",
+      "category": "semantic",
+      "dir": "datasets\\raw\\semantic\\cog__stsb",
+      "provenance": "local Kaggle ayan78/stsbenchmark",
+      "license": "mixed (see LICENSE.txt)",
+      "notes": "headerless TSV; generic adapter produced 0 pairs",
+      "train_records": 5387,
+      "eval_records": 1379,
+      "eval_file": "datasets\\eval\\cognitive\\stsb.jsonl",
+      "assistant_chars": 304101,
+      "est_assistant_tokens": 80026,
+      "filter": {
+        "seen": 5749,
+        "dup_near_prepare_would_drop": 349,
+        "reject_eval_overlap": 5,
+        "dup_exact": 8
+      },
+      "seconds": 2
+    },
+    "wordnet_antonyms": {
+      "name": "wordnet_antonyms",
+      "status": "ok",
+      "category": "concepts",
+      "dir": "datasets\\raw\\concepts\\cog__wordnet_antonyms",
+      "provenance": "local Kaggle duketemon/antonyms-wordnet",
+      "license": "WordNet license (permissive)",
+      "notes": "was 0 records",
+      "train_records": 10000,
+      "eval_records": 0,
+      "eval_file": "datasets\\eval\\cognitive\\wordnet_antonyms.jsonl",
+      "assistant_chars": 457958,
+      "est_assistant_tokens": 120515,
+      "filter": {
+        "seen": 10007,
+        "dup_exact": 7
+      },
+      "seconds": 1
+    },
+    "meld": {
+      "name": "meld",
+      "status": "ok",
+      "category": "emotion",
+      "dir": "datasets\\raw\\emotion\\cog__meld",
+      "provenance": "local Kaggle va6573/meld-text-data",
+      "license": "GPL-3.0",
+      "notes": "emotion recognition in dialogue; replaces cross-speaker pairing",
+      "train_records": 5117,
+      "eval_records": 1500,
+      "eval_file": "datasets\\eval\\cognitive\\meld.jsonl",
+      "assistant_chars": 106712,
+      "est_assistant_tokens": 28082,
+      "filter": {
+        "seen": 6227,
+        "dup_near_prepare_would_drop": 1092,
+        "reject_eval_overlap": 11,
+        "dup_exact": 7
+      },
+      "seconds": 2
+    },
+    "copa": {
+      "name": "copa",
+      "status": "ok",
+      "category": "reasoning",
+      "dir": "datasets\\raw\\reasoning\\cog__copa",
+      "provenance": "HF pkavumba/balanced-copa",
+      "license": "CC BY 4.0",
+      "notes": "",
+      "train_records": 983,
+      "eval_records": 500,
+      "eval_file": "datasets\\eval\\cognitive\\copa.jsonl",
+      "assistant_chars": 29854,
+      "est_assistant_tokens": 7856,
+      "filter": {
+        "seen": 1000,
+        "dup_near_prepare_would_drop": 17
+      },
+      "seconds": 18
+    },
+    "snli": {
+      "name": "snli",
+      "status": "ok",
+      "category": "semantic",
+      "dir": "datasets\\raw\\semantic\\cog__snli",
+      "provenance": "local Kaggle stanfordu/stanford-natural-language-inference-corpus",
+      "license": "CC BY-SA 4.0",
+      "notes": "replaces broken generic conversion (README became a chat record)",
+      "train_records": 50000,
+      "eval_records": 2000,
+      "eval_file": "datasets\\eval\\cognitive\\snli.jsonl",
+      "assistant_chars": 2332155,
+      "est_assistant_tokens": 613725,
+      "filter": {
+        "seen": 59859,
+        "dup_near_prepare_would_drop": 9850,
+        "dup_exact": 9
+      },
+      "seconds": 25
+    },
+    "multinli": {
+      "name": "multinli",
+      "status": "ok",
+      "category": "semantic",
+      "dir": "datasets\\raw\\semantic\\cog__multinli",
+      "provenance": "local Kaggle ceshine/multinli-nyu",
+      "license": "OANC/CC BY-SA 3.0 mix (see README)",
+      "notes": "replaces TSV-read-as-text (parse trees were trained on)",
+      "train_records": 50000,
+      "eval_records": 2000,
+      "eval_file": "datasets\\eval\\cognitive\\multinli.jsonl",
+      "assistant_chars": 2336701,
+      "est_assistant_tokens": 614921,
+      "filter": {
+        "seen": 55977,
+        "dup_near_prepare_would_drop": 5977
+      },
+      "seconds": 51
+    },
+    "wic": {
+      "name": "wic",
+      "status": "ok",
+      "category": "semantic",
+      "dir": "datasets\\raw\\semantic\\cog__wic",
+      "provenance": "HF aps/super_glue:wic",
+      "license": "CC BY-NC 4.0 (non-commercial)",
+      "notes": "",
+      "train_records": 5094,
+      "eval_records": 638,
+      "eval_file": "datasets\\eval\\cognitive\\wic.jsonl",
+      "assistant_chars": 291018,
+      "est_assistant_tokens": 76583,
+      "filter": {
+        "seen": 5428,
+        "dup_near_prepare_would_drop": 334
+      },
+      "seconds": 19
+    },
+    "wordnet_synonyms": {
+      "name": "wordnet_synonyms",
+      "status": "ok",
+      "category": "concepts",
+      "dir": "datasets\\raw\\concepts\\cog__wordnet_synonyms",
+      "provenance": "local Kaggle duketemon/wordnet-synonyms",
+      "license": "WordNet license (permissive)",
+      "notes": "was 0 records",
+      "train_records": 30000,
+      "eval_records": 0,
+      "eval_file": "datasets\\eval\\cognitive\\wordnet_synonyms.jsonl",
+      "assistant_chars": 2063907,
+      "est_assistant_tokens": 543133,
+      "filter": {
+        "seen": 30124,
+        "dup_near_prepare_would_drop": 101,
+        "dup_exact": 23
+      },
+      "seconds": 5
+    },
+    "wordnet_hypernyms": {
+      "name": "wordnet_hypernyms",
+      "status": "ok",
+      "category": "concepts",
+      "dir": "datasets\\raw\\concepts\\cog__wordnet_hypernyms",
+      "provenance": "local Kaggle duketemon/hypernyms-wordnet",
+      "license": "WordNet license (permissive)",
+      "notes": "was 0 records",
+      "train_records": 30000,
+      "eval_records": 0,
+      "eval_file": "datasets\\eval\\cognitive\\wordnet_hypernyms.jsonl",
+      "assistant_chars": 1228551,
+      "est_assistant_tokens": 323302,
+      "filter": {
+        "seen": 30021,
+        "dup_exact": 21
+      },
+      "seconds": 4
+    },
+    "conceptnet": {
+      "name": "conceptnet",
+      "status": "ok",
+      "category": "concepts",
+      "dir": "datasets\\raw\\concepts\\cog__conceptnet",
+      "provenance": "HF openworld-domains/conceptnet-full-en-essentials",
+      "license": "CC BY-SA 4.0 (ConceptNet 5)",
+      "notes": "English-only, 16 relations, grouped by (concept, relation)",
+      "train_records": 60000,
+      "eval_records": 0,
+      "eval_file": "datasets\\eval\\cognitive\\conceptnet.jsonl",
+      "assistant_chars": 2452519,
+      "est_assistant_tokens": 645399,
+      "filter": {
+        "seen": 60345,
+        "dup_exact": 342,
+        "dup_near_prepare_would_drop": 3
+      },
+      "seconds": 915
+    },
+    "proofwriter": {
+      "name": "proofwriter",
+      "status": "ok",
+      "category": "reasoning",
+      "dir": "datasets\\raw\\reasoning\\cog__proofwriter",
+      "provenance": "local Kaggle mathurinache/proofwriter OWA depth-3",
+      "license": "CC BY 4.0",
+      "notes": "was 0 records; up to 4 questions per theory as one multi-turn record",
+      "train_records": 3055,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\proofwriter.jsonl",
+      "assistant_chars": 729296,
+      "est_assistant_tokens": 191920,
+      "filter": {
+        "seen": 4816,
+        "dup_near_prepare_would_drop": 1761
+      },
+      "seconds": 6
+    },
+    "prontoqa": {
+      "name": "prontoqa",
+      "status": "ok",
+      "category": "reasoning",
+      "dir": "datasets\\raw\\reasoning\\cog__prontoqa",
+      "provenance": "HF longface/prontoqa-train (train), renma/ProntoQA (eval)",
+      "license": "unspecified (train copy) / MIT",
+      "notes": "chain-of-thought answers",
+      "train_records": 1064,
+      "eval_records": 500,
+      "eval_file": "datasets\\eval\\cognitive\\prontoqa.jsonl",
+      "assistant_chars": 168753,
+      "est_assistant_tokens": 44408,
+      "filter": {
+        "seen": 2880,
+        "dup_near_prepare_would_drop": 1816
+      },
+      "seconds": 10
+    },
+    "clutrr": {
+      "name": "clutrr",
+      "status": "ok",
+      "category": "reasoning",
+      "dir": "datasets\\raw\\reasoning\\cog__clutrr",
+      "provenance": "HF CLUTRR/v1 refs/convert/parquet",
+      "license": "CC BY-NC 4.0 (non-commercial)",
+      "notes": "kinship reasoning with fact chain",
+      "train_records": 15000,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\clutrr.jsonl",
+      "assistant_chars": 1366507,
+      "est_assistant_tokens": 359607,
+      "filter": {
+        "seen": 19832,
+        "dup_near_prepare_would_drop": 4714,
+        "dup_exact": 118
+      },
+      "seconds": 35
+    },
+    "social_iqa": {
+      "name": "social_iqa",
+      "status": "ok",
+      "category": "reasoning",
+      "dir": "datasets\\raw\\reasoning\\cog__social_iqa",
+      "provenance": "HF allenai/social_i_qa",
+      "license": "CC BY 4.0",
+      "notes": "replaces Kaggle copy that produced 0 records",
+      "train_records": 32071,
+      "eval_records": 1954,
+      "eval_file": "datasets\\eval\\cognitive\\social_iqa.jsonl",
+      "assistant_chars": 705933,
+      "est_assistant_tokens": 185771,
+      "filter": {
+        "seen": 33410,
+        "dup_near_prepare_would_drop": 1315,
+        "dup_exact": 24
+      },
+      "seconds": 32
+    },
+    "blended_skill_talk": {
+      "name": "blended_skill_talk",
+      "status": "ok",
+      "category": "friendly",
+      "dir": "datasets\\raw\\friendly\\cog__blended_skill_talk",
+      "provenance": "HF ParlAI/blended_skill_talk",
+      "license": "MIT (ParlAI)",
+      "notes": "multi-turn persona+knowledge+empathy",
+      "train_records": 4522,
+      "eval_records": 980,
+      "eval_file": "datasets\\eval\\cognitive\\blended_skill_talk.jsonl",
+      "assistant_chars": 2036764,
+      "est_assistant_tokens": 535990,
+      "filter": {
+        "seen": 4819,
+        "reject_eval_overlap": 86,
+        "dup_near_prepare_would_drop": 210,
+        "reject_role_order": 1
+      },
+      "seconds": 15
+    }
+  },
+  "updated": "2026-12-04 00:47:04"
+}

@@ -13,6 +13,19 @@ IMPORTANT: by default these are INFERENCE-TIME ablations of ONE trained brain ch
 off after training. That isolates each component's contribution in that model, but it is NOT the same as training
 each baseline from scratch with equal compute. Pass separately trained checkpoints with `extra` for that
 comparison; reports label which kind each row is.
+
+KCIN extension (spec section 26, additive - B0-B7 above are unchanged):
+  B8  response planning                     learned routing + memory + reasoner + response plan, NO workspace
+                                            (B8 vs B7 isolates the workspace; B8 vs B4/B5 the planner)
+  B9  + RL                                  complete brain on the separately trained RL checkpoint
+                                            (<size>_rlvr, else <size>_dpo); skipped when none exists
+  B10 adaptive fusion                       learned cost-aware SPARSE (top-2) routing + plan + workspace + memory
+                                            + reasoner (adaptive compute; B5 is top-2 without cost/plan/workspace)
+  B11 complete KCIN                         every component on the KCIN checkpoint (<size>_kcin, else
+                                            <size>_kcin_mt); skipped when none exists
+Rows with `checkpoint_stage` are evaluated on THAT checkpoint (same size prefix) and labelled
+"separately trained checkpoint"; all other rows are inference-time ablations of the given checkpoint.
+KCIN_SPEC_MAP maps the KCIN spec's B-labels onto these rows (B2/RAG remains engine-level).
 """
 from __future__ import annotations
 
@@ -39,6 +52,38 @@ CONFIGS = {
     "B7": dict(desc="ANCF, complete KNB", brain=True, memory=True, reasoner=True, route="learned", plan=True,
                workspace=True),
 }
+
+# ---- KCIN additions (additive; existing rows above are unchanged)
+CONFIGS.update({
+    "B8": dict(desc="response planning (plan, no workspace)", brain=True, memory=True, reasoner=True,
+               route="learned", plan=True, workspace=False),
+    "B9": dict(desc="+ RL (RLVR / DPO checkpoint)", brain=True, memory=True, reasoner=True, route="learned",
+               plan=True, workspace=True, checkpoint_stage=("rlvr", "dpo")),
+    "B10": dict(desc="adaptive fusion (cost-aware sparse top-2 routing)", brain=True, memory=True, reasoner=True,
+                route="learned", topk=2, plan=True, workspace=True),
+    "B11": dict(desc="complete KCIN", brain=True, memory=True, reasoner=True, route="learned", plan=True,
+                workspace=True, checkpoint_stage=("kcin", "kcin_mt")),
+})
+
+# KCIN spec B-label -> row evaluated here (spec names follow the KNB component order; B2 is engine-level RAG,
+# measured by `friendlm research ablation` / kcin.independent retrieval-assisted mode)
+KCIN_SPEC_MAP = {
+    "B0": ("B0", "standard Transformer"), "B1": ("B1", "+ recurrent memory"),
+    "B2": (None, "+ RAG (engine-level; see research ablation / kcin.independent)"),
+    "B3": ("B3", "+ specialised modules"), "B4": ("B4", "+ fixed routing"), "B5": ("B5", "conventional MoE"),
+    "B6": ("B6", "global workspace"), "B7": ("B7", "ANCF / complete KNB"), "B8": ("B8", "response planning"),
+    "B9": ("B9", "RL"), "B10": ("B10", "adaptive fusion"), "B11": ("B11", "complete KCIN"),
+}
+
+
+def stage_checkpoint(checkpoint: Path, stages) -> Path | None:
+    """<size>_<stage>/best.pt next to `checkpoint` (same size prefix), first stage that exists."""
+    size = Path(checkpoint).parent.name.split("_")[0]
+    for st in stages:
+        p = Path(checkpoint).parent.parent / f"{size}_{st}" / "best.pt"
+        if p.exists():
+            return p
+    return None
 
 
 @contextmanager
@@ -103,6 +148,18 @@ def run(checkpoint: Path, configs: list[str] | None = None, ranking_n: int = 150
 
     for name in configs or list(CONFIGS):
         cfg = CONFIGS[name]
+        if cfg.get("checkpoint_stage"):                    # KCIN rows that need their own trained checkpoint
+            alt = stage_checkpoint(checkpoint, cfg["checkpoint_stage"])
+            if alt is None:
+                rows[name] = {"desc": cfg["desc"], "skipped": "no separately trained checkpoint ("
+                              + " / ".join(cfg["checkpoint_stage"]) + ")"}
+                continue
+            log(f"· {name} {cfg['desc']} ({alt})")
+            m2, _ = FriendLM.load(alt, dev)
+            with configured(m2.eval(), cfg) as m:
+                measure(m, name, cfg, f"separately trained checkpoint {alt.parent.name}")
+            del m2
+            continue
         if cfg.get("brain") and model.brain is None:
             rows[name] = {"desc": cfg["desc"], "skipped": "checkpoint has no brain modules"}
             continue

@@ -631,6 +631,8 @@ def chat(offline: bool = typer.Option(False, help="disable web search"), router:
                         title="FriendLM · Krishna Engine", subtitle="/why /memory /forget /reset /quit"))
     if getattr(eng, "load_error", ""):
         log(f"[red]Model not loaded:[/red] {eng.load_error}")
+    for note in getattr(eng, "ckpt_notes", []):
+        log(f"[yellow]{note}[/yellow]")
     last = None
     while True:
         try:

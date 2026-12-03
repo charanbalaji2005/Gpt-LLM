@@ -320,3 +320,27 @@ def test_minhash_does_not_merge_different_small_talk_but_catches_near_copies():
     assert not d.is_duplicate(a) and not d.is_duplicate(b)                        # previously: b flagged
     near = a.replace("work at the bank", "work at the bank downtown").replace("teller", "bank teller")
     assert d.is_duplicate(near) and d.is_duplicate(a)                             # near-copy and exact copy
+
+
+def test_find_checkpoint_skips_stale_later_stage(tmp_path, monkeypatch):
+    """Chat must not load a memory checkpoint built before the current SFT (audit 2026-12-03)."""
+    import os
+    import time
+    import krishna.engine as E
+    monkeypatch.setattr(E, "CKPT_DIR", tmp_path)
+    def mk(name, t):
+        p = tmp_path / name / "best.pt"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"x")
+        os.utime(p, (t, t))
+        return p
+    now = time.time()
+    mk("knb-tiny_pretrain", now - 300)
+    mem = mk("knb-tiny_memory", now - 200)
+    sft = mk("knb-tiny_sft", now - 100)                     # SFT retrained after memory was built
+    notes = []
+    assert E.find_checkpoint(warn=notes.append) == sft and notes and "stale" in notes[0]
+    os.utime(mem, (now, now))                                # memory re-run on the new SFT
+    assert E.find_checkpoint() == mem
+    mk("nano_sft", now - 10_000)                             # older model size is not chosen
+    assert E.find_checkpoint() == mem

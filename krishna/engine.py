@@ -62,13 +62,40 @@ class Response:
     cognition: dict = field(default_factory=dict)     # brain checkpoints: measured understanding/plan/routing
 
 
-def find_checkpoint(size: str | None = None) -> Path | None:
-    for stage in STAGE_PREFERENCE:
-        pattern = f"{size}_{stage}" if size else f"*_{stage}"
-        hits = sorted(CKPT_DIR.glob(f"{pattern}/best.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if hits:
-            return hits[0]
-    return None
+CHAT_STAGES = ("hcce", "brain", "memory", "personality", "sft")   # stages that produce a chat model
+
+
+def _size_of(p: Path) -> str:
+    return p.parent.name.rsplit("_", 1)[0]
+
+
+def find_checkpoint(size: str | None = None, warn=None) -> Path | None:
+    """Most refined UP-TO-DATE chat checkpoint.
+
+    Audit 2026-12-03: a later stage (memory, brain, hcce) is built ON TOP of an earlier one (sft). Picking it by
+    stage priority alone meant `chat` kept loading a memory checkpoint from 01:01 that was derived from the
+    first (gate-failing) SFT run, although SFT had since been retrained at 22:23. A later-stage checkpoint is now
+    used only if it is NEWER than every earlier chat stage of the same model size; otherwise it is stale and the
+    newest earlier stage is used instead. Pretrain is only a fallback when no chat stage exists."""
+    hits = [p for st in STAGE_PREFERENCE for p in CKPT_DIR.glob(f"{(size or '*')}_{st}/best.pt")]
+    if not hits:
+        return None
+    sizes = {}
+    for p in hits:
+        sizes.setdefault(_size_of(p), []).append(p)
+    # model size: the one whose newest checkpoint is most recent (or the requested one)
+    best_size = size or max(sizes, key=lambda k: max(x.stat().st_mtime for x in sizes[k]))
+    by_stage = {p.parent.name[len(best_size) + 1:]: p for p in sizes.get(best_size, [])}
+    chat = [st for st in CHAT_STAGES if st in by_stage]
+    for i, st in enumerate(chat):
+        later_than_bases = all(by_stage[st].stat().st_mtime >= by_stage[b].stat().st_mtime for b in chat[i + 1:])
+        if later_than_bases:
+            return by_stage[st]
+        if warn:
+            newer = [b for b in chat[i + 1:] if by_stage[b].stat().st_mtime > by_stage[st].stat().st_mtime]
+            warn(f"skipping stale {by_stage[st].parent.name}: built before the newer {', '.join(newer)} checkpoint "
+                 f"(re-run that stage to use it)")
+    return by_stage.get("pretrain")
 
 
 class KrishnaEngine:
@@ -87,7 +114,8 @@ class KrishnaEngine:
         if TOKENIZER_PATH.exists():
             from krishna.tokenizer.bpe import KrishnaTokenizer
             self.tok = KrishnaTokenizer.load()
-        self.model, self.ckpt = None, checkpoint or find_checkpoint()
+        self.ckpt_notes: list[str] = []
+        self.model, self.ckpt = None, checkpoint or find_checkpoint(warn=self.ckpt_notes.append)
         self.load_error = ""
         if self.ckpt and Path(self.ckpt).exists() and self.tok:
             from krishna.model.friendlm import FriendLM

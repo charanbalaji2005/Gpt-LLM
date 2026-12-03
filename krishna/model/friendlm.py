@@ -318,7 +318,9 @@ class FriendLM(nn.Module):
         from krishna.tokenizer.bpe import tokenizer_fingerprint
         extra = {**(extra or {})}
         extra.setdefault("tokenizer_fp", tokenizer_fingerprint())
-        torch.save({"config": self.cfg.to_dict(), "model": self.state_dict(), "extra": extra}, path)
+        tmp = path.with_name(path.name + ".tmp")          # atomic: an interrupted save never leaves a torn best.pt
+        torch.save({"config": self.cfg.to_dict(), "model": self.state_dict(), "extra": extra}, tmp)
+        tmp.replace(path)
         try:  # safetensors copy for distribution (no pickle, safe to share)
             from safetensors.torch import save_model
             save_model(self, str(path.with_suffix(".safetensors")))

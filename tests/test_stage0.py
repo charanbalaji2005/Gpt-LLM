@@ -344,3 +344,30 @@ def test_find_checkpoint_skips_stale_later_stage(tmp_path, monkeypatch):
     assert E.find_checkpoint() == mem
     mk("nano_sft", now - 10_000)                             # older model size is not chosen
     assert E.find_checkpoint() == mem
+
+
+def test_find_checkpoint_skips_corrupt_archive(tmp_path, monkeypatch):
+    """A torn / text-mangled zip checkpoint must not be chosen (2026-12-04 knb-tiny_memory incident)."""
+    import os
+    import time
+    import torch
+    import krishna.engine as E
+    monkeypatch.setattr(E, "CKPT_DIR", tmp_path)
+    now = time.time()
+    sft = tmp_path / "knb-tiny_sft" / "best.pt"
+    sft.parent.mkdir()
+    torch.save({"model": {}}, sft)
+    os.utime(sft, (now - 100, now - 100))
+    mem = tmp_path / "knb-tiny_memory" / "best.pt"
+    mem.parent.mkdir()
+    good = sft.read_bytes()
+    mem.write_bytes(good.decode("utf-8", errors="replace").encode("utf-8"))   # the exact text-copy damage seen
+    notes = []
+    assert E.checkpoint_readable(sft) and not E.checkpoint_readable(mem)
+    assert E.find_checkpoint(warn=notes.append) == sft and any("unreadable" in n for n in notes)
+
+
+def test_model_save_is_atomic(tmp_path):
+    from krishna.model.friendlm import FriendLM
+    import inspect
+    assert ".tmp" in inspect.getsource(FriendLM.save)

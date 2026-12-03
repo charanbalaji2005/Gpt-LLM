@@ -69,6 +69,21 @@ def _size_of(p: Path) -> str:
     return p.parent.name.rsplit("_", 1)[0]
 
 
+def checkpoint_readable(p: Path) -> bool:
+    """Cheap integrity check: a torch zip checkpoint whose central directory cannot be read is corrupt
+    (2026-12-04: knb-tiny_memory/best.pt had been pushed through a UTF-8 text copy and broke `chat`).
+    Legacy non-zip pickles are not judged here."""
+    import zipfile
+    try:
+        with open(p, "rb") as f:
+            if f.read(4) != b"PK":
+                return True
+        with zipfile.ZipFile(p) as z:
+            return any(n.endswith("data.pkl") for n in z.namelist())
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return False
+
+
 def find_checkpoint(size: str | None = None, warn=None) -> Path | None:
     """Most refined UP-TO-DATE chat checkpoint.
 
@@ -78,6 +93,11 @@ def find_checkpoint(size: str | None = None, warn=None) -> Path | None:
     used only if it is NEWER than every earlier chat stage of the same model size; otherwise it is stale and the
     newest earlier stage is used instead. Pretrain is only a fallback when no chat stage exists."""
     hits = [p for st in STAGE_PREFERENCE for p in CKPT_DIR.glob(f"{(size or '*')}_{st}/best.pt")]
+    bad = [p for p in hits if not checkpoint_readable(p)]
+    for p in bad:
+        if warn:
+            warn(f"skipping unreadable {p.parent.name}/{p.name}: corrupt archive (quarantine or re-run that stage)")
+    hits = [p for p in hits if p not in bad]
     if not hits:
         return None
     sizes = {}

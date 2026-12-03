@@ -10,6 +10,7 @@ from krishna.brain import world_model as W
 def test_concept_engine_generalises_to_unseen_pairs():
     vocab = sorted({w for e in [CC.make_example(random.Random(i)) for i in range(400)]
                     for w in e["text"].lower().replace(",", " ").replace(".", " ").split()} | set(CC.FINE) | set(CC.COLOURS))
+    torch.manual_seed(0)                                   # encoder init must not depend on earlier tests
     enc = CC.BagEncoder(vocab, 64)
     cm, ev = CC.train_concepts(enc, 64, steps=300, extra_params=enc.parameters())
     assert ev["seen_pairs"]["fine_acc"] > 0.9

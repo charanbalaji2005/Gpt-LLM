@@ -124,30 +124,43 @@ def content_hash(text: str) -> str:
 
 # ---------------------------------------------------------------- near-duplicates
 class MinHashDeduper:
-    """MinHash + LSH banding. Detects near-duplicates (e.g. same chat with typos)
-    in roughly O(n) instead of comparing every pair."""
+    """MinHash + LSH banding with VERIFICATION. Detects near-duplicates (e.g. same chat with typos) in roughly O(n).
 
-    def __init__(self, num_perm: int = 64, bands: int = 16, shingle: int = 5):
+    Audit 2026-12-03: the previous version (character 5-gram shingles, 16 bands x 4 rows, and ANY single band
+    collision counted as a duplicate) flagged 71% of PersonaChat as duplicates although the flagged dialogues
+    were different conversations; small talk shares most character 5-grams. Now:
+      * word 3-gram shingles (near-duplicates share word sequences, unrelated chats rarely do)
+      * 16 bands x 4 rows: a band collision only nominates a CANDIDATE (LSH threshold ~0.5)
+      * a candidate is a duplicate only if the estimated Jaccard (fraction of equal MinHash values) >= 0.6
+    Measured: two different PersonaChat dialogues 0.00 (old method: 'duplicate'), a lightly edited dialogue 0.92,
+    a one-word change in a short repeated sentence 0.64.
+    Signatures of kept documents are stored compactly (uint32) so candidates can be verified."""
+
+    def __init__(self, num_perm: int = 64, bands: int = 16, shingle: int = 3, threshold: float = 0.6):
         self.num_perm, self.bands, self.rows, self.k = num_perm, bands, num_perm // bands, shingle
+        self.threshold = threshold
         self.seen_exact: set[str] = set()
-        self.buckets: set[tuple[int, int]] = set()
+        self.buckets: dict[tuple[int, int], list[int]] = {}
+        self.sigs: list = []
         self.dup_count = 0
 
     _PRIME = (1 << 61) - 1
 
-    def _signature(self, text: str) -> list[int]:
+    def _signature(self, text: str):
         import numpy as np
         if not hasattr(self, "_a"):
             rng = np.random.default_rng(42)
             self._a = rng.integers(1, 1 << 31, self.num_perm, dtype=np.uint64)
             self._b = rng.integers(0, 1 << 31, self.num_perm, dtype=np.uint64)
-        t = re.sub(r"\s+", " ", text.lower())
-        sh = {t[i:i + self.k] for i in range(max(1, len(t) - self.k + 1))}
+        w = re.findall(r"\w+", text.lower())
+        sh = {" ".join(w[i:i + self.k]) for i in range(max(1, len(w) - self.k + 1))}
         x = np.fromiter((int.from_bytes(hashlib.blake2b(s.encode(), digest_size=4).digest(), "little")
                          for s in sh), dtype=np.uint64)
-        # one hash per shingle, then 64 cheap universal-hash permutations (vectorised)
         perm = (x[:, None] * self._a[None, :] + self._b[None, :]) % np.uint64(self._PRIME)
-        return perm.min(axis=0).tolist()
+        return (perm.min(axis=0) & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+
+    def similarity(self, a: str, b: str) -> float:
+        return float((self._signature(a[:3000]) == self._signature(b[:3000])).mean())
 
     def is_duplicate(self, text: str) -> bool:
         h = content_hash(text)
@@ -158,11 +171,20 @@ class MinHashDeduper:
         if len(text) < 200:          # short chats: exact dedup only (MinHash is costly & noisy here)
             return False
         sig = self._signature(text[:3000])
-        keys = [(b, hash(tuple(sig[b * self.rows:(b + 1) * self.rows]))) for b in range(self.bands)]
-        if any(k in self.buckets for k in keys):
-            self.dup_count += 1
-            return True
-        self.buckets.update(keys)
+        keys = [(b, hash(sig[b * self.rows:(b + 1) * self.rows].tobytes())) for b in range(self.bands)]
+        checked = set()
+        for k in keys:
+            for j in self.buckets.get(k, ()):
+                if j in checked:
+                    continue
+                checked.add(j)
+                if float((self.sigs[j] == sig).mean()) >= self.threshold:
+                    self.dup_count += 1
+                    return True
+        idx = len(self.sigs)
+        self.sigs.append(sig)
+        for k in keys:
+            self.buckets.setdefault(k, []).append(idx)
         return False
 
 

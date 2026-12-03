@@ -308,3 +308,15 @@ def test_cornell_tsv_reader(tmp_path):
 def test_source_cap_policy_present():
     from krishna.data.prepare import SOURCE_POLICY
     assert SOURCE_POLICY["marvelsamuel/empathetic-dialogues"]["max_records"] > 0
+
+
+def test_minhash_does_not_merge_different_small_talk_but_catches_near_copies():
+    from krishna.data.cleaning import MinHashDeduper
+    a = ("hi how are you today | doing great. i had the day off, you? | i only worked half a day i work at the bank | "
+         "that is nice . i work a lot | what do you do ? | just office work , but it is a lot | oh ok i am a teller")
+    b = ("hello there how are you ? | i am doing well. how are you? | i am great thanks, do like boating? | i like it "
+         "when i can get away from my job at the grocery store | its my favorite activity outside of being a dad")
+    d = MinHashDeduper()
+    assert not d.is_duplicate(a) and not d.is_duplicate(b)                        # previously: b flagged
+    near = a.replace("work at the bank", "work at the bank downtown").replace("teller", "bank teller")
+    assert d.is_duplicate(near) and d.is_duplicate(a)                             # near-copy and exact copy

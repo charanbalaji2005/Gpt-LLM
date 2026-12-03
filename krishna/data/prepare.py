@@ -63,6 +63,12 @@ SOURCE_POLICY: dict[str, dict] = {
     "marvelsamuel/empathetic-dialogues": {"max_records": 5000, "why": "dominance cap (was 37% of friendly)"},
     "atharvjairath/empathetic-dialogues-facebook-ai": {"max_records": 3000, "why": "same corpus, single-turn copy"},
     "Cornell-University/movie-dialog-corpus": {"max_records": 12000, "why": "movie scripts: casual but noisy"},
+    # Extractive QA (answers are <=4-word spans copied from a passage) taught "What is X?" -> fragment answers
+    # ("RVS III", "Bronze Age") when no passage is present (knb-tiny audit 2026-12-04). Kept, but capped, so the
+    # explanatory definition data (def/wikipedia_lead) defines how open questions are answered.
+    "stanfordu/stanford-question-answering-dataset": {"max_records": 3000, "why": "extractive spans: cap"},
+    "jeromeblanchet/hotpotqa-question-answering-dataset": {"max_records": 2000, "why": "extractive spans: cap"},
+    "vissarionmoutafis/triviaqatosquad": {"max_records": 1500, "why": "extractive spans: cap"},
     "seerror/seerie-scam-safety-conversations-india": {
         "exclude": "helpline scripts were 13% of friendly SFT and pulled replies toward 'scam' topics"},
     "thedevastator/alpaca-instructions-word-level-classification": {
@@ -260,3 +266,36 @@ def tokenizer_corpus(max_chars: int = 200_000_000):
         yield t
         if seen > max_chars:
             return
+
+
+def apply_source_caps(split: str = "train", log=print) -> dict:
+    """Apply SOURCE_POLICY max_records to ALREADY processed files (deterministic: keeps the first N per source in
+    file order) so a policy change does not need a full re-prepare. Only files where a cap actually removes
+    records are rewritten. Do NOT run while a training process has the processed files open."""
+    removed: Counter = Counter()
+    for f in sorted((PROCESSED_DIR / split).glob("chat_*.jsonl")):
+        counts: Counter = Counter()
+        with open(f, encoding="utf-8") as src:
+            for line in src:
+                counts[json.loads(line).get("source", "")] += 1
+        over = {s_: n - SOURCE_POLICY[s_]["max_records"] for s_, n in counts.items()
+                if SOURCE_POLICY.get(s_, {}).get("max_records") is not None and n > SOURCE_POLICY[s_]["max_records"]}
+        if not over:
+            continue
+        kept: Counter = Counter()
+        tmp = f.with_name(f.name + ".capping")
+        with open(f, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
+            for line in src:
+                s_ = json.loads(line).get("source", "")
+                if s_ in over and kept[s_] >= SOURCE_POLICY[s_]["max_records"]:
+                    continue
+                kept[s_] += 1
+                dst.write(line)
+        try:
+            tmp.replace(f)
+        except PermissionError:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"{f} is in use (training running?); caps NOT applied") from None
+        removed.update(over)
+    log(f"source caps applied to {split}: removed {dict(removed)}")
+    return dict(removed)

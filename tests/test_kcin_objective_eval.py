@@ -17,10 +17,13 @@ WORDS = "hello how are you sad happy exam dog cat job new died lost won great so
 @pytest.fixture(scope="module")
 def tok(tmp_path_factory):
     from krishna.tokenizer.bpe import KrishnaTokenizer
+    from krishna.training.data import SYSTEM_PROMPT
     rnd = random.Random(0)
     d = tmp_path_factory.mktemp("tok")
-    return KrishnaTokenizer.train([" ".join(rnd.choices(WORDS, k=10)) for _ in range(300)], 500, d / "tok.json",
-                                  min_frequency=1)
+    # The system prompt is part of every chat encoding. Without its words in the corpus this 500-token tokenizer
+    # split it into 124 pieces, so at seq=128 no reply fitted and every CCRL group was empty (real tokenizer: 47).
+    corpus = [" ".join(rnd.choices(WORDS, k=10)) for _ in range(300)] + [SYSTEM_PROMPT] * 50
+    return KrishnaTokenizer.train(corpus, 500, d / "tok.json", min_frequency=1)
 
 
 def _model(tok, **kw):

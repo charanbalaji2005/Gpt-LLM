@@ -187,7 +187,9 @@ def make_neural_only_engine(checkpoint: Path | None = None, device: str = "auto"
 # ---------------------------------------------------------------------------------------------- statistics
 def bootstrap_ci(values, n_boot: int = 1000, alpha: float = 0.05, seed: int = 0) -> dict:
     """Mean of per-item values with a percentile bootstrap (1-alpha) interval over items."""
-    v = np.asarray(list(values), dtype=float)
+    # Sorted: the interval depends only on the multiset of values, not their order (proportion_ci relies on it;
+    # [1,1,0,1]*25 and 75 ones + 25 zeros gave lo 0.66 vs 0.67 with the same seed).
+    v = np.sort(np.asarray(list(values), dtype=float))
     if v.size == 0:
         return {"mean": None, "lo": None, "hi": None, "n": 0}
     rng = np.random.default_rng(seed)

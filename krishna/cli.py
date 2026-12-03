@@ -1980,14 +1980,27 @@ def train_contrastive_response(size: str = "knb-tiny", checkpoint: Optional[Path
                                lam: float = typer.Option(1.0, help="weight of the contrastive term"),
                                eval_every: int = 250, eval_n: int = 150,
                                max_lm_regress: float = typer.Option(0.05, help="reject if held-out LM loss rises more"),
-                               device: str = "auto"):
+                               neg_mix: str = typer.Option("original", help="negatives: 'original' (other dialogues "
+                                                           "only), 'default', or 'type=w,...' with types context_swap,"
+                                                           " emotion_contradict, entity_sub, related_wrong, multi_turn "
+                                                           "(the dialogue's own earlier reply: anti history-copying), "
+                                                           "generic"),
+                               loss: str = typer.Option("infonce", help="infonce | margin | both"),
+                               margin: float = 0.2, device: str = "auto"):
     """CCRL: joint LM + InfoNCE on the model's own reply likelihood, so replies must depend on the message.
     Starts from the SFT checkpoint, never overwrites it; writes {size}_ccrl/best.pt only if the gate passes."""
-    from krishna.training.ccrl import train_ccrl
+    from krishna.training.ccrl import parse_neg_mix, train_ccrl
+    try:
+        mix = parse_neg_mix(neg_mix)
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--neg-mix")
+    if loss not in ("infonce", "margin", "both"):
+        raise typer.BadParameter("choose infonce, margin or both", param_hint="--loss")
     ck = checkpoint or _ckpt_for(size, ("sft",))
+    log(f"init {ck} · negatives {mix or 'original'} · loss {loss} · lam {lam} · lr {lr}")
     res = train_ccrl(ck, _tok(), _device(device), C.CKPT_DIR / f"{size}_ccrl", steps=steps, batch=batch, k=k,
                      seq=seq, lr=lr, tau=tau, lam=lam, eval_every=eval_every, eval_n=eval_n,
-                     max_lm_regress=max_lm_regress, log=log)
+                     max_lm_regress=max_lm_regress, log=log, neg_mix=mix, loss=loss, margin=margin)
     log(f"before {res['before']}\nbest   {res['best']}\naccepted: {res['accepted']}")
 
 
@@ -2001,13 +2014,16 @@ def eval_context_sensitivity(size: str = "knb-tiny", checkpoint: Optional[Path] 
     cks = [checkpoint] if checkpoint else [p for st in ("sft", "memory", "ccrl")
                                            if (p := C.CKPT_DIR / f"{size}_{st}" / "best.pt").exists()]
     t = Table(title=f"context sensitivity ({split}, n={n}, k={k})")
-    for c in ("checkpoint", "rank@1", "MRR", "chance", "ctx gain", "gain>0", "generic beats true", "LM loss"):
+    for c in ("checkpoint", "rank@1", "MRR", "chance", "ctx gain", "gain>0", "generic beats true",
+              "own prev reply beats true", "LM loss"):
         t.add_column(c)
     for ck in cks:
         model, _ = FriendLM.load(ck, dev)
         r = evaluate_context_sensitivity(model, _tok(), dev, split=split, n=n, k=k, seq=seq)
+        pc = r.get("prev_copy_beats_true")
         t.add_row(ck.parent.name, f"{r.get('rank1', 0):.2f}", f"{r.get('mrr', 0):.2f}", f"{r.get('chance', 0):.2f}",
                   f"{r.get('ctx_gain', 0):+.3f}", f"{r.get('ctx_gain_pos_frac', 0):.0%}",
-                  f"{r.get('generic_beats_true', 0):.0%}", f"{r.get('lm_loss_true_reply', 0):.3f}")
+                  f"{r.get('generic_beats_true', 0):.0%}",
+                  f"{pc:.0%} (n={r.get('n_prev', 0)})" if pc is not None else "-", f"{r.get('lm_loss_true_reply', 0):.3f}")
         del model
     log(t)

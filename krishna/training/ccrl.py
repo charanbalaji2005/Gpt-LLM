@@ -217,6 +217,37 @@ def _neg_related(items, i, rng, pos):
     return best
 
 
+def previous_reply(item: dict) -> str | None:
+    """Most recent earlier assistant turn of the item's dialogue (>= 2 words, not a false negative of the true
+    reply), i.e. what a history-copying model would repeat. None for single-turn items."""
+    return next((m["content"] for m in reversed(item.get("msgs", [])) if m.get("role") == "assistant"
+                 and len(m["content"].split()) >= 2 and not is_false_negative(item["reply"], m["content"])), None)
+
+
+def parse_neg_mix(spec: str | None) -> dict | None:
+    """CLI spec -> neg_mix. 'original' / '' / None = the original CCRL negatives (mix=None); 'default' =
+    DEFAULT_NEG_MIX; otherwise 'type=weight,...' (e.g. 'multi_turn=0.4,context_swap=0.3,generic=0.3')."""
+    if spec is None or spec.strip().lower() in ("", "original", "none"):
+        return None
+    if spec.strip().lower() == "default":
+        return dict(DEFAULT_NEG_MIX)
+    mix = {}
+    for part in spec.split(","):
+        name, _, w = part.partition("=")
+        name = name.strip()
+        if name not in NEGATIVE_TYPES:
+            raise ValueError(f"unknown negative type {name!r}; choose from {', '.join(NEGATIVE_TYPES)}")
+        try:
+            mix[name] = float(w)
+        except ValueError:
+            raise ValueError(f"weight for {name!r} must be a number, got {w!r}") from None
+        if mix[name] < 0:
+            raise ValueError(f"weight for {name!r} must be >= 0")
+    if not any(v > 0 for v in mix.values()):
+        raise ValueError("neg-mix needs at least one positive weight")
+    return mix
+
+
 def _neg_multi_turn(items, i, rng, pos):
     earlier = [m["content"] for m in items[i].get("msgs", []) if m.get("role") == "assistant"]
     rng.shuffle(earlier)
@@ -363,12 +394,15 @@ def evaluate_context_sensitivity(model, tok, device, split: str = "val", n: int 
                                  batch: int = 4) -> dict:
     """Held-out: rank@1 / MRR among k candidates, context-swap gain (`ctx_gain` == `ctx_gain_swapped`, another
     dialogue's context), context-ablation gains (`ctx_gain_removed`: empty message; `ctx_gain_shuffled`: words
-    shuffled within each turn), generic-reply preference, LM loss."""
+    shuffled within each turn), generic-reply preference, LM loss, and history copying:
+    `prev_copy_beats_true` = fraction of multi-turn items where the model scores its OWN PREVIOUS reply (the most
+    recent earlier assistant turn, repeated verbatim) above the true reply (`n_prev` items had one)."""
     was = model.training
     model.eval()
     items = load_pairs(split, tasks, limit=max(n * 3, 50), seed=seed, data_dir=data_dir)
     rng = random.Random(seed)
     rank1 = mrr = gen1 = 0
+    prev1 = n_prev = 0
     gains: list[float] = []
     g_rem: list[float] = []
     g_shf: list[float] = []
@@ -408,6 +442,13 @@ def evaluate_context_sensitivity(model, tok, device, split: str = "val", n: int 
         mrr += 1.0 / r
         gains.append(float(sc[0] - s_shuf))
         gen1 += int(len(s_gen) > 0 and float(s_gen.max()) > float(sc[0]))
+        prev = previous_reply(it)
+        if prev is not None:
+            pe = encode_candidate(tok, it, prev, seq)
+            if sum(pe[1]) > 0:
+                sp, _, _ = score_sequences(model, [pe], [tid], tok.pad_id, device)
+                n_prev += 1
+                prev1 += int(float(sp[0]) > float(sc[0]))
         used += 1
     model.train(was)
     if not used:
@@ -419,6 +460,7 @@ def evaluate_context_sensitivity(model, tok, device, split: str = "val", n: int 
             "ctx_gain_removed": round(sum(g_rem) / used, 4),
             "ctx_gain_shuffled": round(sum(g_shf) / used, 4),
             "generic_beats_true": round(gen1 / used, 4),
+            "prev_copy_beats_true": round(prev1 / n_prev, 4) if n_prev else None, "n_prev": n_prev,
             "lm_loss_true_reply": round(nll_tot / max(tok_tot, 1.0), 4)}
 
 

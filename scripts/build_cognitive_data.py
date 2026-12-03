@@ -557,7 +557,9 @@ def _valid(rec, stats):
         if not m["content"] or not m["content"].strip():
             stats["reject_empty_turn"] += 1
             return False
-        if re.search(r"\{[a-z_]+\}|number\d\b|\[MASK\]|<unk>", m["content"]):
+        c = m["content"]
+        latex = "\\" in c or "$" in c          # \frac{a}{b} is math, not an unfilled template slot
+        if (not latex and re.search(r"\{[a-z_]+\}", c)) or re.search(r"number\d\b|\[MASK\]|<unk>", c):
             stats["reject_placeholder"] += 1
             return False
     if msgs[-1]["role"] != "assistant":

@@ -128,3 +128,21 @@ Root causes found after the knb-tiny gate FAILED (rank@1 0.39, stock "I'm sorry 
 Result (train records): pretrain 853k (~518M tokens, was ~79M), friendly 88k (was 33k), information 162k,
 code 368k, math 38k, reasoning 36k; 145,530 contaminated records removed; friendly role-order violations 0.
 Next (user runs): sft from knb-tiny_pretrain -> train contrastive-response (CCRL) -> memory -> evaluate conversation.
+
+## 2026-12-04: cognitive dataset expansion v1 (friendlm-0c; `logs/build_cognitive_v1.log`)
+All 32 datasets of the requested list are present. `scripts/build_cognitive_data.py` + `scripts/build_cross_task.py`
+wrote 22 sources to `datasets/raw/<cat>/cog__<name>/` (manifest: `datasets/manifests/cognitive_v1.json`, held-out
+sets: `datasets/eval/cognitive/`, never under raw/). ~542k train / ~21k eval records, 0 failed sources.
+* Repaired (were 0 records or junk via the generic adapter): SNLI 50k, MultiNLI 50k (TSV had been trained as text
+  incl. parse trees), STS-B 5.4k, WordNet syn/ant/hyp 70k, ProofWriter 3.1k (x4 questions each), MELD 5.1k,
+  Social IQa 32k. Originals excluded in prepare.py SOURCE_POLICY, raw files untouched.
+* New: WiC 5.1k, ConceptNet 60k, Wikidata 60k (RJZ/wikidata_triple_en, CC0), PrOntoQA 1.1k, CLUTRR 15k,
+  COPA 1k, Blended Skill Talk 4.5k, MultiWOZ 6.7k, MATH 6.5k, CodeSearchNet-py 25k (~4.1M target tokens:
+  down-weight code in the sampler), CNN/DM 15k, SAMSum 13.7k, cross-task conversations 30k.
+* prepare.py: semantic/ and concepts/ -> reasoning task (were falling through to friendly); friendlm-03's
+  duplicate hf__ copies (BST, MultiWOZ, MATH, CLUTRR, PrOntoQA, CSN, ConceptNet) excluded.
+* Licenses: WiC, CLUTRR, DailyDialog non-commercial; SAMSum CC BY-NC-ND (research only).
+* Not done yet: token-based SFT category sampler, preference/RL data, violent-reply filter for EmpatheticDialogues
+  turns, rebuilding cross_task after prepare (its "word" pool is empty until cog sources are processed).
+Next (user runs): `friendlm dataset prepare` (full run, not --append, so the excluded originals leave processed/),
+then `python scripts/build_cross_task.py` again, then `friendlm dataset prepare --only cog/cross_task --append`.

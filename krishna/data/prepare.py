@@ -39,6 +39,16 @@ _REPLACED_BY_COG = {
     "mathurinache/proofwriter": "cog/proofwriter (0 records)",
     "va6573/meld-text-data": "cog/meld (adjacent utterances of different speakers paired as user/assistant)",
     "thedevastator/social-i-qa-a-dataset-for-social-inquiry-questio": "cog/social_iqa (0 records)",
+    # Raw parquet copies downloaded in parallel by scripts/download_extra_datasets.py: same corpora as the
+    # cog__ conversions, so reading both would double-count them (and the generic adapter does not know
+    # MultiWOZ's nested turns or CLUTRR's [name] markup).
+    "hf/blended_skill_talk": "cog/blended_skill_talk (same corpus)",
+    "hf/multiwoz_v22": "cog/multiwoz (same corpus)",
+    "hf/hendrycks_math": "cog/math_competition (same corpus)",
+    "hf/clutrr": "cog/clutrr (same corpus)",
+    "hf/prontoqa": "cog/prontoqa (same corpus)",
+    "hf/codesearchnet_python": "cog/codesearchnet_python (same corpus)",
+    "hf/conceptnet_en": "cog/conceptnet (same corpus)",
 }
 
 

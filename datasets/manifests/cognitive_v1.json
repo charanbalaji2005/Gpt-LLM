@@ -296,7 +296,176 @@
         "reject_role_order": 1
       },
       "seconds": 15
+    },
+    "multiwoz": {
+      "name": "multiwoz",
+      "status": "ok",
+      "category": "friendly",
+      "dir": "datasets\\raw\\friendly\\cog__multiwoz",
+      "provenance": "HF pfb30/multi_woz_v22",
+      "license": "Apache-2.0",
+      "notes": "task-oriented",
+      "train_records": 6749,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\multiwoz.jsonl",
+      "assistant_chars": 3590033,
+      "est_assistant_tokens": 944745,
+      "filter": {
+        "seen": 16874,
+        "dup_near_prepare_would_drop": 1432,
+        "reject_eval_overlap": 486,
+        "dup_exact": 8207
+      },
+      "seconds": 36
+    },
+    "math_competition": {
+      "name": "math_competition",
+      "status": "ok",
+      "category": "math",
+      "dir": "datasets\\raw\\math\\cog__math_competition",
+      "provenance": "HF EleutherAI/hendrycks_math",
+      "license": "MIT",
+      "notes": "solutions <= 1800 chars",
+      "train_records": 6479,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\math_competition.jsonl",
+      "assistant_chars": 3203702,
+      "est_assistant_tokens": 843079,
+      "filter": {
+        "seen": 7302,
+        "dup_near_prepare_would_drop": 821,
+        "reject_eval_overlap": 1,
+        "reject_placeholder": 1
+      },
+      "seconds": 43
+    },
+    "codesearchnet_python": {
+      "name": "codesearchnet_python",
+      "status": "ok",
+      "category": "code",
+      "dir": "datasets\\raw\\code\\cog__codesearchnet_python",
+      "provenance": "HF claudios/code_search_net:python",
+      "license": "per-repo OSS licenses (CodeSearchNet)",
+      "notes": "docstring -> function",
+      "train_records": 25000,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\codesearchnet_python.jsonl",
+      "assistant_chars": 15675912,
+      "est_assistant_tokens": 4125240,
+      "filter": {
+        "seen": 28863,
+        "dup_near_prepare_would_drop": 2999,
+        "reject_placeholder": 861,
+        "reject_eval_overlap": 3
+      },
+      "seconds": 41
+    },
+    "cnn_dailymail": {
+      "name": "cnn_dailymail",
+      "status": "ok",
+      "category": "information",
+      "dir": "datasets\\raw\\information\\cog__cnn_dailymail",
+      "provenance": "HF abisee/cnn_dailymail:3.0.0",
+      "license": "Apache-2.0",
+      "notes": "articles 400-1800 chars (512-token context)",
+      "train_records": 15000,
+      "eval_records": 500,
+      "eval_file": "datasets\\eval\\cognitive\\cnn_dailymail.jsonl",
+      "assistant_chars": 3369315,
+      "est_assistant_tokens": 886661,
+      "filter": {
+        "seen": 18210,
+        "dup_near_prepare_would_drop": 3094,
+        "dup_exact": 116
+      },
+      "seconds": 81
+    },
+    "samsum": {
+      "name": "samsum",
+      "status": "ok",
+      "category": "information",
+      "dir": "datasets\\raw\\information\\cog__samsum",
+      "provenance": "HF knkarthick/samsum",
+      "license": "CC BY-NC-ND 4.0 (non-commercial, no-derivatives: research only)",
+      "notes": "",
+      "train_records": 13699,
+      "eval_records": 806,
+      "eval_file": "datasets\\eval\\cognitive\\samsum.jsonl",
+      "assistant_chars": 1479954,
+      "est_assistant_tokens": 389461,
+      "filter": {
+        "seen": 14549,
+        "dup_near_prepare_would_drop": 831,
+        "reject_eval_overlap": 18,
+        "dup_exact": 1
+      },
+      "seconds": 41
+    },
+    "wikidata": {
+      "name": "wikidata",
+      "status": "ok",
+      "category": "concepts",
+      "dir": "datasets\\raw\\concepts\\cog__wikidata",
+      "provenance": "HF RJZ/wikidata_triple_en",
+      "license": "CC0 1.0 (Wikidata)",
+      "notes": "English labelled triples, ~50 relations with natural questions, grouped by (entity, relation)",
+      "train_records": 60000,
+      "eval_records": 0,
+      "eval_file": "datasets\\eval\\cognitive\\wikidata.jsonl",
+      "assistant_chars": 3568057,
+      "est_assistant_tokens": 938962,
+      "filter": {
+        "seen": 60072,
+        "dup_near_prepare_would_drop": 57,
+        "dup_exact": 15
+      },
+      "seconds": 86
+    },
+    "cross_task": {
+      "name": "cross_task",
+      "status": "ok",
+      "category": "friendly",
+      "dir": "datasets\\raw\\friendly\\cog__cross_task",
+      "provenance": "composed from processed train pairs (eval: test pairs) + generated arithmetic with computed answers",
+      "license": "inherits component licenses",
+      "train_records": 30000,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\cross_task.jsonl",
+      "assistant_chars": 9032517,
+      "est_assistant_tokens": 2376978,
+      "train_pool_sizes": {
+        "casual": 20425,
+        "emotional": 7665,
+        "code": 40000,
+        "facts": 32540,
+        "reasoning": 29777,
+        "word": 0
+      },
+      "eval_pool_sizes": {
+        "casual": 211,
+        "emotional": 68,
+        "code": 1541,
+        "facts": 324,
+        "reasoning": 273,
+        "word": 0
+      },
+      "turn_usage": {
+        "casual": 14165,
+        "math": 14716,
+        "facts": 14259,
+        "emotional": 14196,
+        "math_followup": 4188,
+        "recall": 3515,
+        "code": 14349,
+        "reasoning": 14052
+      },
+      "adjacent_turns": {
+        "switch": 83654,
+        "same": 745
+      },
+      "rejected_too_long": 11,
+      "seconds": 17
     }
   },
-  "updated": "2026-12-04 00:47:04"
+  "updated": "2026-12-04 00:54:11"
 }

@@ -118,3 +118,13 @@ heads (spec 34: no step-level labels); speculative decoding (spec 46); curriculu
 mitigation (spec 42: objectives are trained by their own stages).
 New dependencies: none (everything above uses PyTorch + stdlib). Optional: onnx, faiss-cpu, pywinpty,
 faster-whisper, sounddevice, Pillow.
+
+## 2026-12-03: data coverage repair and re-prepare (`prepare_v3.log`, 3.4 h, EXIT 0)
+Root causes found after the knb-tiny gate FAILED (rank@1 0.39, stock "I'm sorry to hear that" replies):
+* MinHash dedup false positives (any single LSH band collision on character 5-grams = "duplicate"): 71% of
+  PersonaChat and 1.72M records overall were dropped. Fixed (word 3-grams, verified Jaccard >= 0.6): efa35cc.
+* PersonaChat (JSON + CSV), EmpatheticDialogues Customer/Agent copy and Cornell TSV produced 0 records; fixed b862af1.
+* EmpatheticDialogues capped (5000 + 3000) instead of excluded; per-task SFT draw cap 25% (friendlm-32).
+Result (train records): pretrain 853k (~518M tokens, was ~79M), friendly 88k (was 33k), information 162k,
+code 368k, math 38k, reasoning 36k; 145,530 contaminated records removed; friendly role-order violations 0.
+Next (user runs): sft from knb-tiny_pretrain -> train contrastive-response (CCRL) -> memory -> evaluate conversation.

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Iterator
 
 TEXT_EXT = {".txt", ".md"}
-MAX_JSON_BYTES = 150_000_000   # whole-file json.loads needs ~10x RAM; 600MB OOM'd a 16GB machine
+MAX_JSON_BYTES = 250_000_000   # whole-file json.loads needs ~10x RAM; 600MB OOM'd a 16GB machine (210MB PersonaChat loads in ~2GB)
 
 PAIR_KEYS = [  # (user column, assistant column, optional extra-input column)
     ("instruction", "output", "input"), ("instruction", "response", "context"),
@@ -30,7 +30,7 @@ PAIR_KEYS = [  # (user column, assistant column, optional extra-input column)
     ("question", "code", None), ("problem", "code", None), ("intent", "snippet", None),
     ("func_documentation_string", "func_code_string", None), ("docstring", "code", None),
 ]
-DIALOG_KEYS = ["dialog", "dialogue", "dialogs", "utterances", "conversation", "turns", "dialog_text"]
+DIALOG_KEYS = ["dialog", "dialogue", "dialogs", "utterances", "conversation", "turns", "dialog_text", "chat"]
 TEXT_KEYS = ["text", "story", "content", "article", "body", "sentence", "passage", "document"]
 GROUP_KEYS = ["dialogueid", "dialogue_id", "conversation_id", "conv_id", "dialog_id", "conv"]
 SPEAKER_LINE = re.compile(r"^\s*([A-Za-z][\w .'-]{0,24}?)\s*:\s+(.+)$")
@@ -177,9 +177,26 @@ def reasoning_record(row: dict) -> dict | None:
     return None
 
 
+_CUSTOMER = re.compile(r"Customer\s*:\s*(.*?)\s*(?:Agent\s*:\s*)?$", re.S)
+
+
+def empathetic_customer_agent(row: dict) -> dict | None:
+    """atharvjairath/empathetic-dialogues: cell 'Customer :<text>\nAgent :' + labels = the agent's reply.
+    (Previously matched the emotion-LABEL branch because of its `emotion` column and yielded nothing.)"""
+    cols = {k.lower().strip(): k for k in row}
+    if "empathetic_dialogues" not in cols or "labels" not in cols:
+        return None
+    cell, reply = str(row[cols["empathetic_dialogues"]] or ""), str(row[cols["labels"]] or "").strip()
+    m = _CUSTOMER.search(cell.split("Customer :")[-1] and "Customer :" + cell.split("Customer :")[-1])
+    user = (m.group(1) if m else "").strip()
+    if not user or not reply or reply.lower() == "nan":
+        return None
+    return {"type": "chat", "messages": [{"role": "user", "content": user}, {"role": "assistant", "content": reply}]}
+
+
 def row_to_record(row: dict) -> dict | None:
     row = fill_number_slots(row)
-    rec = reasoning_record(row)
+    rec = reasoning_record(row) or empathetic_customer_agent(row)
     if rec is not None:
         return rec
     cols = {k.lower().strip(): k for k in row}
@@ -387,6 +404,18 @@ def _iter_json(path: Path) -> Iterator[dict]:
     except json.JSONDecodeError:   # many ".json" files are really JSON-lines
         yield from _iter_jsonl_fallback(path)
         return
+    if isinstance(data, dict) and any(isinstance(v, list) and v and isinstance(v[0], dict) and "utterances" in v[0]
+                                      for v in data.values()):
+        # PersonaChat (self_original): the last utterance's history + its gold reply (last candidate) is the whole
+        # dialogue; history[0] is the partner, so the bot (gold reply side) becomes the assistant.
+        for split in data.values():
+            for dialog in split if isinstance(split, list) else []:
+                utts = dialog.get("utterances") or []
+                if utts and utts[-1].get("candidates"):
+                    turns = list(utts[-1].get("history", [])) + [utts[-1]["candidates"][-1]]
+                    if len(turns) >= 2:
+                        yield {"__dialog__": turns}
+        return
     if isinstance(data, dict):
         if "data" in data and isinstance(data["data"], list):      # SQuAD v1/v2 nested format
             for art in data["data"]:
@@ -497,6 +526,26 @@ def _cornell(folder: Path) -> Iterator[dict]:
         for ln in f:
             ids = ast.literal_eval(ln.split(" +++$+++ ")[-1].strip())
             turns = [lines[i] for i in ids if i in lines]
+            if len(turns) >= 2:
+                yield {"__dialog__": turns}
+
+
+def _cornell_tsv(folder: Path) -> Iterator[dict]:
+    """Kaggle TSV copy of the Cornell movie-dialog corpus: movie_lines.tsv (id, user, movie, name, text) and
+    movie_conversations.tsv (u1, u2, movie, "['L194' 'L195' ...]")."""
+    lines_f, conv_f = folder / "movie_lines.tsv", folder / "movie_conversations.tsv"
+    if not lines_f.exists() or not conv_f.exists():
+        return
+    lines = {}
+    with open(lines_f, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            p = ln.rstrip("\r\n").split("\t")
+            if len(p) >= 5:
+                lines[p[0]] = p[4].strip()
+    with open(conv_f, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            ids = re.findall(r"L\d+", ln.split("\t")[-1])
+            turns = [lines[i] for i in ids if lines.get(i)]
             if len(turns) >= 2:
                 yield {"__dialog__": turns}
 
@@ -625,6 +674,8 @@ def iter_file_records(path: Path, category: str, limit: int | None = None) -> It
         rows = _iter_arrow(path)
     elif ext == ".raw":
         rows = _iter_wikitext(path)
+    elif path.name == "movie_lines.tsv":
+        rows = _cornell_tsv(path.parent)
     elif ext in (".csv", ".tsv"):
         rows = _iter_csv(path)
     elif ext in (".json", ".jsonl"):

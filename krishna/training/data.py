@@ -165,6 +165,29 @@ class PretrainDataset(Dataset):
 TASK_TOKEN_TARGETS = {"friendly": 0.25, "information": 0.25, "code": 0.20, "math": 0.15, "reasoning": 0.15}
 TASK_GROUP = {"dsa": "code"}
 MAX_SHORT_FRAC = 0.15        # at most this share of a task's draws may be <=2-word replies
+# Token balancing alone let reasoning (14 supervised tokens/sample) take 61% of SFT draws and
+# 3.7 epochs (knb-tiny run, 2026-12-03): the model learned short generic replies. Cap draws per task.
+MAX_TASK_DRAW_SHARE = 0.25
+
+
+def cap_draw_shares(p: dict[str, float], cap: float = MAX_TASK_DRAW_SHARE) -> dict[str, float]:
+    """Clip each task's draw probability at `cap`, giving the excess to uncapped tasks in proportion."""
+    z = sum(p.values()) or 1.0
+    p = {t: v / z for t, v in p.items()}
+    if cap * len(p) < 1.0:
+        return p
+    capped: set[str] = set()
+    while True:
+        over = [t for t, v in p.items() if t not in capped and v > cap + 1e-12]
+        if not over:
+            return p
+        capped.update(over)
+        for t in over:
+            p[t] = cap
+        free = [t for t in p if t not in capped]
+        fz = sum(p[t] for t in free) or 1.0
+        for t in free:
+            p[t] = p[t] / fz * (1.0 - cap * len(capped))
 
 
 def _reply_words(r: dict) -> int:
@@ -317,8 +340,9 @@ class ChatDataset(Dataset):
         tt = self.token_targets(targets)
         mt = self.mean_supervised_tokens()
         w = [0.0] * len(self.index)
+        p_draw = cap_draw_shares({t: tt[t] / max(mt[t], 1e-6) for t in self._by_task})   # draws per token, capped
         for t, idx in self._by_task.items():
-            p_task = tt[t] / max(mt[t], 1e-6)              # draws needed per token
+            p_task = p_draw[t]
             for i, q in self._within_task_weights(t).items():
                 w[i] = p_task * q
         z = sum(w) or 1.0
@@ -369,213 +393,9 @@ class ChatDataset(Dataset):
         return json.loads(fh.readline())
 
     def encode_fit(self, r: dict) -> tuple[list[int], list[int]]:
+        """Encode a record so the assistant reply survives truncation (shared with the memory stage)."""
         return fit_chat(self.tok, r["messages"], r.get("task", "friendly") if self.use_task_tokens else None,
                         r.get("context"), self.seq_len)
-
-    def __getitem__(self, i):
-        j = random.randint(0, len(self.data) - self.seq_len - 2)
-        chunk = torch.from_numpy(self.data[j:j + self.seq_len + 1].astype(np.int64))
-        x, y = chunk[:-1], chunk[1:]
-        return {"input_ids": x, "targets": y, "loss_mask": torch.ones_like(y), "task_id": -1}
-
-
-# Instruction-tuning mix measured in SUPERVISED TOKENS, not records (spec §8). Tasks missing from the data
-# have their share redistributed; `dsa` shares the coding budget.
-TASK_TOKEN_TARGETS = {"friendly": 0.25, "information": 0.25, "code": 0.20, "math": 0.15, "reasoning": 0.15}
-TASK_GROUP = {"dsa": "code"}
-MAX_SHORT_FRAC = 0.15        # at most this share of a task's draws may be <=2-word replies
-
-
-def _reply_words(r: dict) -> int:
-    asst = [m["content"] for m in r.get("messages", []) if m.get("role") == "assistant"]
-    return len(asst[-1].split()) if asst else 0
-
-
-class ChatDataset(Dataset):
-    """Multitask chat SFT.
-
-    Index time (audit 2026-12-02): records with unresolved placeholders are skipped; short (<=2 word)
-    replies are KEPT (valid answers such as 'Paris') but capped at MAX_SHORT_FRAC of each task's draws,
-    because extractive / True-False data made the model answer everything with fragments.
-    Item time: `encode_fit` guarantees supervised tokens; a record that still has none is replaced by
-    another record of the same task (counted in `self.replaced`)."""
-
-    def __init__(self, tok: KrishnaTokenizer, split: str, seq_len: int,
-                 tasks: list[str] | None = None, use_task_tokens: bool = True, data_dir: Path | None = None,
-                 filter_records: bool = True):
-        from krishna.data.cleaning import has_placeholder
-        self.tok, self.seq_len, self.use_task_tokens = tok, seq_len, use_task_tokens
-        self.index: list[tuple[Path, int, str]] = []
-        self.short: list[bool] = []
-        self.skipped: Counter = Counter()
-        for f in sorted(((data_dir or PROCESSED_DIR) / split).glob("chat_*.jsonl")):
-            task = f.stem.replace("chat_", "")
-            if tasks and task not in tasks:
-                continue
-            with open(f, "rb") as fh:
-                off = 0
-                for line in fh:
-                    start, off = off, off + len(line)
-                    if filter_records:
-                        try:
-                            r = json.loads(line)
-                        except ValueError:
-                            self.skipped["malformed_json"] += 1
-                            continue
-                        if any(has_placeholder(m.get("content", "")) for m in r.get("messages", [])):
-                            self.skipped["placeholder"] += 1
-                            continue
-                        n = _reply_words(r)
-                        if n == 0:
-                            self.skipped["no_reply"] += 1
-                            continue
-                        self.short.append(n <= 2)
-                    else:
-                        self.short.append(False)
-                    self.index.append((f, start, task))
-        if not self.index:
-            raise ValueError(f"No chat data in {PROCESSED_DIR / split}. Run `friendlm dataset prepare`.")
-        self._fh: dict[Path, object] = {}
-        self._by_task: dict[str, list[int]] = {}
-        for i, (_, _, t) in enumerate(self.index):
-            self._by_task.setdefault(t, []).append(i)
-        self.replaced = 0
-        self._mean_tokens: dict[str, float] | None = None
-
-    # ------------------------------------------------------------ sampling
-    def _within_task_weights(self, task: str) -> dict[int, float]:
-        """Uniform within a task, except short replies are down-weighted to <= MAX_SHORT_FRAC of draws."""
-        idx = self._by_task[task]
-        n_short = sum(self.short[i] for i in idx)
-        n_long = len(idx) - n_short
-        if n_short == 0 or n_long == 0 or n_short / len(idx) <= MAX_SHORT_FRAC:
-            return {i: 1.0 / len(idx) for i in idx}
-        w_short = MAX_SHORT_FRAC / n_short
-        w_long = (1 - MAX_SHORT_FRAC) / n_long
-        return {i: (w_short if self.short[i] else w_long) for i in idx}
-
-    def mean_supervised_tokens(self, per_task: int = 256, seed: int = 0) -> dict[str, float]:
-        """Expected supervised (loss-mask) tokens per draw from each task, measured with encode_fit."""
-        if self._mean_tokens is None:
-            rng = random.Random(seed)
-            out = {}
-            for t, idx in self._by_task.items():
-                w = self._within_task_weights(t)
-                pick = rng.sample(idx, min(per_task, len(idx)))
-                tot = sum(w[i] for i in pick)
-                out[t] = sum(w[i] * sum(self.encode_fit(self.read(i))[1][1:]) for i in pick) / max(tot, 1e-12)
-            self._mean_tokens = out
-        return self._mean_tokens
-
-    def token_targets(self, targets: dict[str, float] | None = None) -> dict[str, float]:
-        targets = dict(targets or TASK_TOKEN_TARGETS)
-        present = set(self._by_task)
-        out: dict[str, float] = {}
-        for group, share in targets.items():
-            members = [t for t in present if TASK_GROUP.get(t, t) == group]
-            n = sum(len(self._by_task[t]) for t in members)
-            for t in members:
-                out[t] = share * len(self._by_task[t]) / max(1, n)
-        for t in present - set(out):            # a task with no target gets a small default share
-            out[t] = 0.05
-        z = sum(out.values()) or 1.0
-        return {t: v / z for t, v in out.items()}
-
-    def token_balanced_weights(self, targets: dict[str, float] | None = None) -> list[float]:
-        """Per-record weights so each task supplies its target share of SUPERVISED TOKENS."""
-        tt = self.token_targets(targets)
-        mt = self.mean_supervised_tokens()
-        w = [0.0] * len(self.index)
-        for t, idx in self._by_task.items():
-            p_task = tt[t] / max(mt[t], 1e-6)              # draws needed per token
-            for i, q in self._within_task_weights(t).items():
-                w[i] = p_task * q
-        z = sum(w) or 1.0
-        return [x / z for x in w]
-
-    def mix_report(self, weights: list[float], draws: int) -> dict[str, dict]:
-        """Expected draws, records, epochs over the data and supervised-token share for `draws` samples."""
-        mt = self.mean_supervised_tokens()
-        rep = {}
-        tok_tot = 0.0
-        for t, idx in self._by_task.items():
-            p = sum(weights[i] for i in idx)
-            rep[t] = {"records": len(idx), "short_frac": round(sum(self.short[i] for i in idx) / len(idx), 3),
-                      "draw_share": round(p, 4), "expected_epochs": round(p * draws / len(idx), 2),
-                      "mean_sup_tokens": round(mt[t], 1)}
-            rep[t]["_tok"] = p * mt[t]
-            tok_tot += rep[t]["_tok"]
-        for t in rep:
-            rep[t]["token_share"] = round(rep[t].pop("_tok") / max(tok_tot, 1e-9), 4)
-        return rep
-
-    def sample_weights(self, alpha: float = 0.5, task_weights: dict[str, float] | None = None) -> list[float]:
-        """p(task) ∝ w_task · n_task^alpha. alpha=1 natural mix, alpha=0 uniform over tasks.
-        Stops huge datasets (e.g. code) from drowning small ones (e.g. empathy); `task_weights`
-        lets you deliberately up-weight conversation for a chat model."""
-        counts = Counter(t for _, _, t in self.index)
-        tw = task_weights or {}
-        return [tw.get(t, 1.0) * counts[t] ** alpha / counts[t] for _, _, t in self.index]
-
-    def task_shares(self, alpha: float = 0.5, task_weights: dict[str, float] | None = None) -> dict[str, float]:
-        counts = Counter(t for _, _, t in self.index)
-        tw = task_weights or {}
-        raw = {t: tw.get(t, 1.0) * n ** alpha for t, n in counts.items()}
-        z = sum(raw.values()) or 1.0
-        return {t: round(v / z, 3) for t, v in sorted(raw.items())}
-
-    def task_counts(self) -> dict:
-        return dict(Counter(t for _, _, t in self.index))
-
-    def __len__(self):
-        return len(self.index)
-
-    def read(self, i) -> dict:
-        f, off, _ = self.index[i]
-        fh = self._fh.get(f) or open(f, "rb")
-        self._fh[f] = fh
-        fh.seek(off)
-        return json.loads(fh.readline())
-
-    def encode_fit(self, r: dict) -> tuple[list[int], list[int]]:
-        """Encode a record so the assistant reply survives truncation.
-        Audit finding: QA records carry a retrieval passage of up to 6000 chars; with seq_len 384 the
-        reply was cut off completely, so those samples trained on NOTHING (zero loss mask) - or, when
-        partly cut, taught the model replies that never reach <END_TURN>. The passage is now trimmed
-        (by tokens) to the budget that leaves room for the reply."""
-        task = r.get("task", "friendly")
-        t = task if self.use_task_tokens else None
-        msgs = r["messages"]
-        ctx = r.get("context")
-        L = self.seq_len + 1
-        ids, mask = self.tok.encode_chat(msgs, task=t, context=ctx, system=SYSTEM_PROMPT)
-        if len(ids) <= L:
-            return ids, mask
-        # 1) multi-turn: drop the oldest exchanges (keep a user-first conversation) until it fits
-        while len(msgs) > 2 and len(self.tok.encode_chat(msgs, task=t, system=SYSTEM_PROMPT)[0]) > L:
-            cut = next((k for k in range(2, len(msgs)) if msgs[k]["role"] == "user"), None)
-            if cut is None:
-                break
-            msgs = msgs[cut:]
-        base, base_mask = self.tok.encode_chat(msgs, task=t, system=SYSTEM_PROMPT)
-        if ctx:
-            # 2) passage: keep a token window that contains the answer when the answer occurs in it
-            budget = L - len(base) - 3                       # <TOOL_RESULT><DOC> ... <END_TURN>
-            if budget >= 32:
-                ctx_ids = self.tok.encode(ctx)
-                start = 0
-                answer = msgs[-1]["content"].strip() if msgs and msgs[-1]["role"] == "assistant" else ""
-                pos = ctx.find(answer) if answer else -1
-                if pos >= 0 and len(ctx_ids) > budget:
-                    ans_tok = len(self.tok.encode(ctx[:pos]))
-                    start = max(0, min(ans_tok - budget // 2, len(ctx_ids) - budget))
-                ctx = self.tok.decode(ctx_ids[start:start + budget])
-                ids, mask = self.tok.encode_chat(msgs, task=t, context=ctx, system=SYSTEM_PROMPT)
-            else:
-                ids, mask = base, base_mask
-        else:
-            ids, mask = base, base_mask
-        return ids[:L], mask[:L]
 
     def __getitem__(self, i):
         return self.item_with_record(i)[0]

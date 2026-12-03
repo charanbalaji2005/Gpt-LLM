@@ -258,3 +258,53 @@ def test_tokenizer_fingerprint_mismatch_is_refused(tok, cfg, tmp_path, monkeypat
     monkeypatch.setattr(B, "tokenizer_fingerprint", lambda path=None: "bbbb")
     with pytest.raises(ValueError, match="different tokenizer"):
         load_or_init(cfg, tmp_path / "x.pt", torch.device("cpu"))
+
+
+# ---------------------------------------------------------------- friendly sources that yielded 0 records (2026-12-03)
+def test_personachat_json_reader(tmp_path):
+    from krishna.data.adapters import iter_file_records
+    d = {"train": [{"personality": ["i like dogs ."], "utterances": [
+        {"history": ["hi !"], "candidates": ["x", "hello , how are you ?"]},
+        {"history": ["hi !", "hello , how are you ?", "good , you ?"], "candidates": ["y", "great , thanks ."]}]}],
+        "valid": []}
+    p = tmp_path / "pc.json"
+    p.write_text(json.dumps(d), encoding="utf-8")
+    r = list(iter_file_records(p, "friendly"))
+    assert len(r) == 1 and [m["role"] for m in r[0]["messages"]] == ["user", "assistant", "user", "assistant"]
+    assert r[0]["messages"][-1]["content"] == "great , thanks ."                 # gold = last candidate
+
+
+def test_personachat_csv_chat_column(tmp_path):
+    from krishna.data.adapters import iter_file_records
+    p = tmp_path / "personality.csv"
+    p.write_text(',Persona,chat\n0,i like dogs.,"hi there\nhello! do you like dogs?\nyes i do"\n', encoding="utf-8")
+    r = list(iter_file_records(p, "friendly"))
+    assert r and r[0]["messages"][0] == {"role": "user", "content": "hi there"}
+
+
+def test_empathetic_customer_agent_reader(tmp_path):
+    from krishna.data.adapters import iter_file_records
+    p = tmp_path / "ed.csv"
+    p.write_text(',Situation,emotion,empathetic_dialogues,labels\n'
+                 '0,x,sad,"Customer :I lost my dog today.\nAgent :","Oh no, I am so sorry. What happened?"\n',
+                 encoding="utf-8")
+    r = list(iter_file_records(p, "friendly"))
+    assert r == [{"type": "chat", "messages": [{"role": "user", "content": "I lost my dog today."},
+                                                {"role": "assistant", "content": "Oh no, I am so sorry. What happened?"}]}]
+
+
+def test_cornell_tsv_reader(tmp_path):
+    from krishna.data.adapters import iter_dataset_files, iter_file_records
+    (tmp_path / "movie_lines.tsv").write_text("L2\tu1\tm0\tB\tFine, you?\r\nL1\tu0\tm0\tA\tHow are you?\r\n"
+                                              "L3\tu0\tm0\tA\tGreat.\r\n", encoding="utf-8")
+    (tmp_path / "movie_conversations.tsv").write_text("u0\tu1\tm0\t['L1' 'L2' 'L3']\n", encoding="utf-8")
+    files = list(iter_dataset_files(tmp_path))
+    assert [f.name for f in files] == ["movie_lines.tsv"]                      # conversations file is not re-read
+    r = list(iter_file_records(files[0], "friendly"))
+    # turns ordered by the conversation file; the trailing unanswered user turn is dropped (records end on a reply)
+    assert [m["content"] for m in r[0]["messages"]] == ["How are you?", "Fine, you?"]
+
+
+def test_source_cap_policy_present():
+    from krishna.data.prepare import SOURCE_POLICY
+    assert SOURCE_POLICY["marvelsamuel/empathetic-dialogues"]["max_records"] > 0

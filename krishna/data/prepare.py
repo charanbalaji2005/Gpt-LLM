@@ -30,6 +30,12 @@ CATEGORY_TO_TASK = {"pretrain": "pretrain", "friendly": "friendly", "information
 SOURCE_POLICY: dict[str, dict] = {
     "marawanxmamdouh/dialogsum": {"exclude": "dialogue -> third-person summary; not a conversation"},
     "mikedoes/open-pii-masking-500k-ai4privacy": {"exclude": "PII-masking task, not conversation"},
+    # EmpatheticDialogues was 37% of friendly turns and the knb-tiny model collapsed onto its stock replies
+    # ("I'm sorry to hear that"). Speaker roles were checked (storyteller = user, listener = assistant, grouped by
+    # speaker_idx), so the source is CAPPED rather than excluded: emotional conversations stay represented.
+    "marvelsamuel/empathetic-dialogues": {"max_records": 5000, "why": "dominance cap (was 37% of friendly)"},
+    "atharvjairath/empathetic-dialogues-facebook-ai": {"max_records": 3000, "why": "same corpus, single-turn copy"},
+    "Cornell-University/movie-dialog-corpus": {"max_records": 12000, "why": "movie scripts: casual but noisy"},
     "seerror/seerie-scam-safety-conversations-india": {
         "exclude": "helpline scripts were 13% of friendly SFT and pulled replies toward 'scam' topics"},
     "thedevastator/alpaca-instructions-word-level-classification": {
@@ -134,6 +140,10 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
                     rec, rec_task = _apply_policy(rec, source, task)
                     if rec is None:
                         stats["dropped"]["excluded_source"] += 1
+                        continue
+                    cap = SOURCE_POLICY.get(source, {}).get("max_records")
+                    if cap is not None and stats["per_source"][source] >= cap:
+                        stats["dropped"]["source_cap"] += 1
                         continue
                     rec = _clean_record(rec)
                     if rec is None:

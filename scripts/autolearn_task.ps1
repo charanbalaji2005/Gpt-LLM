@@ -22,8 +22,12 @@ if ($Install) {
     $action = New-ScheduledTaskAction -Execute $Py -Argument $TaskArgs -WorkingDirectory $Repo
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $trigger.Delay = "PT$($DelayMinutes)M"
-    $settings = New-ScheduledTaskSettingsSet -DisallowStartIfOnBatteries -StopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Hours 3) -MultipleInstances IgnoreNew -StartWhenAvailable
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3) -MultipleInstances IgnoreNew `
+        -StartWhenAvailable
+    # Windows PowerShell 5.1 has no switches for these (only -AllowStartIfOnBatteries / -DontStopIfGoingOnBatteries);
+    # set the properties explicitly so the charger-only rule never depends on a default.
+    $settings.DisallowStartIfOnBatteries = $true
+    $settings.StopIfGoingOnBatteries = $true
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
         -Description "FriendLM gated SFT continuation (krishna/training/autolearn.py). Charger only; never overwrites existing checkpoints." `
@@ -44,7 +48,7 @@ else {
     $t = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     if ($t) {
         $i = Get-ScheduledTaskInfo -TaskName $Name
-        Write-Output "Task: $($t.State) · last run $($i.LastRunTime) (result $($i.LastTaskResult)) · next $($i.NextRunTime)"
+        Write-Output "Task: $($t.State); last run $($i.LastRunTime) (result $($i.LastTaskResult)); next $($i.NextRunTime)"
     } else { Write-Output "Task '$Name' is not installed." }
     Set-Location $Repo
     & $Py -m krishna.training.autolearn status

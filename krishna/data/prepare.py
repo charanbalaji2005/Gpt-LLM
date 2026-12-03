@@ -70,6 +70,12 @@ SOURCE_POLICY: dict[str, dict] = {
     "stanfordu/stanford-question-answering-dataset": {"max_records": 3000, "why": "extractive spans: cap"},
     "jeromeblanchet/hotpotqa-question-answering-dataset": {"max_records": 2000, "why": "extractive spans: cap"},
     "vissarionmoutafis/triviaqatosquad": {"max_records": 1500, "why": "extractive spans: cap"},
+    # SmolTalk / Tulu-3 instruction SFT (downloaded 2026-12-04 by scripts/hf_download.py; raw/instruction ->
+    # information task). Capped so they complement, not replace, the rest of the information mix (147k records);
+    # keep_lang drops non-Latin-script rows (Tulu-3 is multilingual; Latin-script non-English is NOT detected).
+    "hf/smoltalk_magpie": {"max_records": 25000, "keep_lang": ["en"], "why": "large: cap"},
+    "hf/tulu3_sft": {"max_records": 25000, "keep_lang": ["en"], "why": "large, multilingual: cap + English"},
+    "hf/smoltalk2_if": {"max_records": 10000, "keep_lang": ["en"], "why": "instruction following: cap"},
     "seerror/seerie-scam-safety-conversations-india": {
         "exclude": "helpline scripts were 13% of friendly SFT and pulled replies toward 'scam' topics"},
     "thedevastator/alpaca-instructions-word-level-classification": {
@@ -189,6 +195,10 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
                         stats["dropped"]["duplicate"] += 1
                         continue
                     rec["source"], rec["lang"] = source, detect_script(text)
+                    keep = SOURCE_POLICY.get(source, {}).get("keep_lang")
+                    if keep and rec["lang"] not in keep:
+                        stats["dropped"]["language"] += 1
+                        continue
                     split = "test" if eval_file else _split_for(text)
                     if rec["type"] == "label":
                         name = "aux_emotion"

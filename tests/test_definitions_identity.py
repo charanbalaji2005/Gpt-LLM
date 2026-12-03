@@ -55,3 +55,12 @@ def test_apply_source_caps_only_rewrites_capped_files(tmp_path, monkeypatch):
     assert sum(r["source"] == capped for r in kept) == cap and kept[-1]["source"] == "other"
     assert untouched.stat().st_mtime_ns == mtime
     assert not list(d.glob("*.capping"))
+
+
+def test_instruction_sources_capped_and_language_filtered():
+    from krishna.data.cleaning import detect_script
+    from krishna.data.prepare import SOURCE_POLICY
+    for s in ("hf/smoltalk_magpie", "hf/tulu3_sft", "hf/smoltalk2_if"):
+        assert SOURCE_POLICY[s]["max_records"] <= 25000 and SOURCE_POLICY[s]["keep_lang"] == ["en"]
+    assert detect_script("Explain photosynthesis in simple words.") in SOURCE_POLICY["hf/tulu3_sft"]["keep_lang"]
+    assert detect_script("请解释光合作用的过程以及它为什么重要。") not in SOURCE_POLICY["hf/tulu3_sft"]["keep_lang"]

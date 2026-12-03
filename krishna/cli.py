@@ -354,8 +354,13 @@ def train_pretrain(size: str = "nano", steps: int = 2000, batch: int = 16, accum
 def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int = 2, lr: float = 3e-4,
               seq: int = 384, alpha: float = 0.5, device: str = "auto", init: Optional[Path] = None,
               grad_ckpt: bool = False, resume: bool = False, no_task_tokens: bool = False,
-              mix: str = typer.Option("tokens", help="tokens = 25/25/20/15/15 supervised-token targets; "
-                                                     "alpha = old n^alpha record sampling"),
+              mix: str = typer.Option("groups", help="groups = assistant-target-token shares per capability "
+                                                     "group (conversation 25, reasoning 20, information 15, "
+                                                     "math 15, code 15, emotional 10); tokens = per-task "
+                                                     "25/25/20/15/15; alpha = old n^alpha record sampling"),
+              group_weights: str = typer.Option("", help="override group shares, e.g. "
+                                                         "'conversation=0.3,code=0.1' (renormalised)"),
+              group_cap: float = typer.Option(0.0, help="optional cap on any group's DRAW share (0 = off)"),
               max_epochs: float = typer.Option(4.0, help="warn if a task would be repeated more than this"),
               optimizer: str = typer.Option("adamw", help="adamw | lion | adafactor | sgd"),
               layer_decay: float = typer.Option(1.0, help="layer-wise LR decay (1 = off)"),
@@ -378,9 +383,16 @@ def train_sft(size: str = "nano", steps: int = 2000, batch: int = 16, accum: int
         val_ds = None
     if train_ds.skipped:
         log(f"skipped records: {dict(train_ds.skipped)}")
-    weights = train_ds.token_balanced_weights() if mix == "tokens" else train_ds.sample_weights(alpha)
     draws = steps * batch * accum
-    rep = train_ds.mix_report(weights, draws)
+    if mix == "groups":
+        from krishna.training.data import parse_group_weights
+        weights = train_ds.group_balanced_weights(parse_group_weights(group_weights), cap=group_cap or None)
+        rep = train_ds.group_mix_report(weights, draws)
+        for r in rep.values():
+            r.setdefault("short_frac", 0.0)
+    else:
+        weights = train_ds.token_balanced_weights() if mix == "tokens" else train_ds.sample_weights(alpha)
+        rep = train_ds.mix_report(weights, draws)
     t = Table(title=f"SFT mix ({mix}) for {draws:,} samples")
     for c in ("task", "records", "short", "draw share", "token share", "sup tok/sample", "epochs"):
         t.add_column(c)

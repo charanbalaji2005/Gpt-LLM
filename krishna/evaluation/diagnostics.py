@@ -221,8 +221,9 @@ def audit_model(model, tok, split: str = "val", seq_len: int = 128, data_dir: Pa
     ds = ChatDataset(tok, split, seq_len, data_dir=data_dir)
     shift_ok, mask_ok, checked = True, True, 0
     for i in random.Random(0).sample(range(len(ds)), min(32, len(ds))):
-        item = ds[i]
-        rec = ds.read(i)
+        # The record actually used: __getitem__ swaps in another record of the same task when this one has
+        # no supervised tokens, so comparing against ds.read(i) reported a false masking failure.
+        item, rec = ds.item_with_record(i)
         ids, mask = ds.encode_fit(rec)
         x, y, lm = item["input_ids"].tolist(), item["targets"].tolist(), item["loss_mask"].tolist()
         shift_ok &= x[1:len(ids) - 1] == y[: len(ids) - 2] and y[: len(ids) - 1] == ids[1:]
@@ -232,7 +233,10 @@ def audit_model(model, tok, split: str = "val", seq_len: int = 128, data_dir: Pa
         # every trained span must come from an assistant message
         replies = [m["content"] for m in rec["messages"] if m["role"] == "assistant"]
         for seg in trained.split("<END_TURN>"):
-            seg = seg.strip()
+            # Truncation at seq_len can split a multi-byte character (byte-level BPE); the decoded half
+            # character is U+FFFD, which made a correct prefix of the reply fail startswith (audit 2026-12-04:
+            # the only failure in 64 records was a Korean-commented python-train function).
+            seg = seg.strip().rstrip("�").strip()
             if seg and not any(seg in tok.decode(tok.encode(r)) or tok.decode(tok.encode(r)).startswith(seg)
                                for r in replies):
                 mask_ok = False

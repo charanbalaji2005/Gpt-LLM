@@ -16,12 +16,16 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from krishna.data.response_filter import reply_problem  # noqa: E402
+
 PROC = ROOT / "datasets" / "processed"
 OUT = ROOT / "datasets" / "raw" / "friendly" / "cog__cross_task"
 EVAL = ROOT / "datasets" / "eval" / "cognitive" / "cross_task.jsonl"
@@ -35,8 +39,13 @@ POOLS = [
     ("code", "chat_code", ("mbpp", "python-train", "codesearchnet"), 220, 600),
     ("facts", "chat_information", ("slimorca", "dolly", "alpaca", "trivia"), 160, 220),
     ("reasoning", "chat_reasoning", ("copa", "social_iqa", "commonsenseqa", "openbookqa", "arc"), 300, 120),
-    ("word", "chat_reasoning", ("wordnet", "conceptnet", "wic"), 200, 160),
+    ("word", "chat_reasoning", ("wordnet", "conceptnet", "wikidata"), 200, 200),
+    ("semantic", "chat_reasoning", ("snli", "multinli", "stsb", "wic"), 320, 140),
 ]
+# Same-topic blocks: 2-3 CONSECUTIVE exchanges from real multi-turn conversations (natural continuations).
+BLOCK_SOURCES = ("dailydialog", "blended_skill_talk", "multiwoz", "personachat")
+BLOCK_MAX_CHARS = 700
+GREETING_RE = re.compile(r"(?i)^\W*(hi|hello|hey|good (morning|evening|afternoon))\b")
 # A reply must answer what the greeting actually asked: only "how are you"-type greetings get a status reply.
 GREET_ASK = ["Hi, how are you?", "Hi! How's it going?", "Hey, what's up?", "Hello, how's your day going?",
              "Hey! How are you doing today?"]
@@ -53,6 +62,15 @@ RECALL_U = ["What was the first thing I asked you?", "Remind me, what was my fir
 
 
 def arithmetic(rng):
+    q, a_txt, r, *_ = arithmetic_ops(rng)
+    return q, a_txt, r
+
+
+def _calc(x, y, op):
+    return {"+": x + y, "-": x - y, "*": x * y, "/": x // y if y else None}[op]
+
+
+def arithmetic_ops(rng):
     op = rng.choice("+-*/")
     a, b = rng.randint(1, 99), rng.randint(1, 99)
     if op == "/":
@@ -66,7 +84,20 @@ def arithmetic(rng):
     q = rng.choice([f"What is {a} {rng.choice(word)} {b}?", f"what's {a} {sym} {b}", f"Calculate {a} {sym} {b}.",
                     f"Quick one: {a} {rng.choice(word)} {b}?"])
     a_txt = rng.choice([f"{r}.", f"{a} {sym} {b} = {r}.", f"It's {r}."])
-    return q, a_txt, r
+    return q, a_txt, r, a, b, op
+
+
+OP_WORD = {"+": "plus", "-": "minus", "*": "times", "/": "divided by"}
+OP_SYM = {"+": "+", "-": "-", "*": "×", "/": "÷"}
+
+
+def correct_arith(rng, x, y, op):
+    """The user corrects the operation they meant; the answer is recomputed from the same numbers."""
+    new = rng.choice([o for o in "+-*" if o != op] + (["/"] if y and x % y == 0 and op != "/" else []))
+    r = _calc(x, y, new)
+    q = rng.choice([f"Sorry, I meant {x} {OP_WORD[new]} {y}.", f"Oops, I meant {OP_WORD[new]}, not {OP_WORD[op]}.",
+                    f"Wait, make that {x} {OP_SYM[new]} {y}."])
+    return q, rng.choice([f"No problem: {x} {OP_SYM[new]} {y} = {r}.", f"Then it's {r}."]), r
 
 
 def follow_arith(rng, prev):
@@ -96,10 +127,30 @@ def load_pools(split, rng, per_pool=40_000):
                 if len(m) < 2 or m[0]["role"] != "user" or m[1]["role"] != "assistant":
                     continue
                 u, a = m[0]["content"].strip(), m[1]["content"].strip()
+                if reply_problem(a):              # aggressive / threatening / malformed reply: not a positive
+                    continue
                 if len(u) <= umax and len(a) <= amax and len(u) > 3 and len(a) > 1:
                     pools[name].append((u, a))
         rng.shuffle(pools[name])
         pools[name] = pools[name][:per_pool]
+    p = PROC / split / "chat_friendly.jsonl"
+    if p.exists():
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                if not any(s in r.get("source", "").lower() for s in BLOCK_SOURCES):
+                    continue
+                m = r["messages"]
+                k = 2 * rng.randint(2, 3)
+                if len(m) < k or any(m[i]["role"] != ("user" if i % 2 == 0 else "assistant") for i in range(k)):
+                    continue
+                ex = [(m[i]["content"].strip(), m[i + 1]["content"].strip()) for i in range(0, k, 2)]
+                if any(reply_problem(a) or not u or not a for u, a in ex):
+                    continue
+                if sum(len(u) + len(a) for u, a in ex) <= BLOCK_MAX_CHARS:
+                    pools["block"].append(ex)
+        rng.shuffle(pools["block"])
+        pools["block"] = pools["block"][:per_pool]
     return pools
 
 
@@ -110,23 +161,41 @@ def conversation(rng, pools, usage):
                  [rng.choice(GREET_PLAIN), rng.choice(GREET_PLAIN_A)])
         kinds.append("greeting")
     n_core = rng.randint(2, 4)
-    last_kind, last_val = None, None
-    domains = [d for d in ("casual", "emotional", "code", "facts", "reasoning", "word", "math") if
+    last_kind, last_val, last_ops = None, None, None
+    pool_users = []                                          # pool-derived turns (for the eval-reuse check)
+    domains = [d for d in ("casual", "emotional", "code", "facts", "reasoning", "word", "semantic", "math") if
                d == "math" or pools.get(d)]
     for _ in range(n_core):
-        # context-dependent follow-up on arithmetic (verified: computed from the previous answer)
-        if last_kind == "math" and rng.random() < 0.35:
-            q, a, last_val = follow_arith(rng, last_val)
+        # context-dependent follow-ups on arithmetic (verified: computed from the previous turn)
+        if last_kind == "math" and rng.random() < 0.45:
+            if last_ops and rng.random() < 0.35:
+                q, a, last_val = correct_arith(rng, *last_ops)
+                kind, last_ops = "correction", None
+            else:
+                q, a, last_val = follow_arith(rng, last_val)
+                kind = "math_followup"
             msgs += [q, a]
-            kinds.append("math_followup")
-            usage["math_followup"] += 1
+            kinds.append(kind)
+            usage[kind] += 1
             continue
-        choices = [d for d in domains if d != last_kind]     # force a topic switch
+        if pools.get("block") and last_kind != "block" and rng.random() < 0.2:   # a same-topic stretch of a real chat
+            ex = pools["block"][usage["block"] % len(pools["block"])]
+            usage["block"] += 1
+            if msgs and GREETING_RE.match(ex[0][0]):         # the chat already opened: skip the block's own hello
+                ex = ex[1:]
+            for u, a in ex:
+                msgs += [u, a]
+                kinds.append("same_topic")
+                pool_users.append(u)
+            last_kind = "block"                              # never two unrelated blocks back to back
+            continue
+        choices = [d for d in domains if d != last_kind]     # otherwise switch topic
         d = rng.choice(choices)
         if d == "math":
-            q, a, last_val = arithmetic(rng)
+            q, a, last_val, *last_ops = arithmetic_ops(rng)
         else:
             q, a = pools[d][usage[d] % len(pools[d])]
+            pool_users.append(q)
         usage[d] += 1
         msgs += [q, a]
         kinds.append(d)
@@ -142,7 +211,7 @@ def conversation(rng, pools, usage):
     out = [{"role": "user" if i % 2 == 0 else "assistant", "content": c} for i, c in enumerate(msgs)]
     if sum(len(c) for c in msgs) > MAX_CHARS:
         return None, kinds
-    return {"messages": out, "kinds": kinds}, kinds
+    return {"messages": out, "kinds": kinds, "pool_users": pool_users}, kinds
 
 
 def build(split, n, seed):
@@ -172,7 +241,13 @@ def main(argv):
     ne = int(argv[argv.index("--eval") + 1]) if "--eval" in argv else 1000
     t0 = time.time()
     train, pool_sizes, usage, sw, tl = build("train", n, "cross-task-v1-train")
-    evals, epool, _, _, _ = build("test", ne, "cross-task-v1-test")
+    evals, epool, _, _, _ = build("test", 2 * ne, "cross-task-v1-test")    # over-generate: reuse is dropped
+    # Eval independence: no eval conversation may reuse an underlying (pool-derived) training turn.
+    used = {u for r in train for u in r["pool_users"]}
+    n_before = len(evals)
+    evals = [r for r in evals if not any(u in used for u in r["pool_users"])]
+    eval_reuse_dropped = n_before - len(evals)
+    evals = evals[:ne]
     OUT.mkdir(parents=True, exist_ok=True)
     EVAL.parent.mkdir(parents=True, exist_ok=True)
     asst = 0
@@ -182,13 +257,14 @@ def main(argv):
             f.write(json.dumps({"messages": r["messages"]}, ensure_ascii=False) + "\n")
     with open(EVAL, "w", encoding="utf-8") as f:
         for r in evals:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"messages": r["messages"], "kinds": r["kinds"]}, ensure_ascii=False) + "\n")
     info = {"name": "cross_task", "status": "ok" if train else "EMPTY", "category": "friendly",
             "dir": str(OUT.relative_to(ROOT)), "provenance": "composed from processed train pairs (eval: test pairs) "
             "+ generated arithmetic with computed answers", "license": "inherits component licenses",
             "train_records": len(train), "eval_records": len(evals), "eval_file": str(EVAL.relative_to(ROOT)),
             "assistant_chars": asst, "est_assistant_tokens": int(asst / 3.8), "train_pool_sizes": pool_sizes,
             "eval_pool_sizes": epool, "turn_usage": usage, "adjacent_turns": sw, "rejected_too_long": tl,
+            "eval_dropped_for_training_reuse": eval_reuse_dropped,
             "seconds": round(time.time() - t0)}
     (OUT / ".done").write_text(json.dumps(info))
     m = json.loads(MANIFEST.read_text()) if MANIFEST.exists() else {"version": "cognitive_v1", "sources": {}}

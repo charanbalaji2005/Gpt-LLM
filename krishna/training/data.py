@@ -170,6 +170,40 @@ MAX_SHORT_FRAC = 0.15        # at most this share of a task's draws may be <=2-w
 MAX_TASK_DRAW_SHARE = 0.25
 
 
+# SFT capability groups (2026-12-04). Shares are of ASSISTANT-TARGET TOKENS, not records. A record's group comes
+# from its source, because emotional data lives in chat_friendly and semantic/concept data in chat_reasoning.
+SFT_GROUPS = ["conversation", "reasoning", "information", "math", "code", "emotional"]
+SFT_GROUP_TARGETS = {"conversation": 0.25, "reasoning": 0.20, "information": 0.15, "math": 0.15, "code": 0.15,
+                     "emotional": 0.10}
+_EMOTIONAL_SOURCES = ("empathetic", "meld", "goemotion", "go-emotion", "social_iqa", "social-i-qa", "emotion")
+_TASK_TO_GROUP = {"friendly": "conversation", "information": "information", "reasoning": "reasoning",
+                  "math": "math", "code": "code", "dsa": "code"}
+
+
+def record_group(task: str, source: str = "") -> str:
+    """reasoning = semantic (NLI/STS/WiC), concepts (WordNet/ConceptNet/Wikidata) and logic; emotional = emotion
+    recognition, empathy and social reasoning wherever they were filed; everything else follows its task."""
+    s = (source or "").lower()
+    if any(k in s for k in _EMOTIONAL_SOURCES):
+        return "emotional"
+    return _TASK_TO_GROUP.get(task, "conversation")
+
+
+def parse_group_weights(spec: str | None) -> dict[str, float] | None:
+    """'conversation=0.3,code=0.1' -> dict, renormalised over the groups given + defaults for the rest."""
+    if not spec:
+        return None
+    out = dict(SFT_GROUP_TARGETS)
+    for part in spec.split(","):
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k not in SFT_GROUP_TARGETS:
+            raise ValueError(f"unknown SFT group {k!r}; groups: {', '.join(SFT_GROUPS)}")
+        out[k] = float(v)
+    z = sum(out.values())
+    return {k: v / z for k, v in out.items()}
+
+
 def cap_draw_shares(p: dict[str, float], cap: float = MAX_TASK_DRAW_SHARE) -> dict[str, float]:
     """Clip each task's draw probability at `cap`, giving the excess to uncapped tasks in proportion."""
     z = sum(p.values()) or 1.0
@@ -261,6 +295,7 @@ class ChatDataset(Dataset):
         self.tok, self.seq_len, self.use_task_tokens = tok, seq_len, use_task_tokens
         self.index: list[tuple[Path, int, str]] = []
         self.short: list[bool] = []
+        self.group: list[str] = []
         self.skipped: Counter = Counter()
         for f in sorted(((data_dir or PROCESSED_DIR) / split).glob("chat_*.jsonl")):
             task = f.stem.replace("chat_", "")
@@ -284,8 +319,10 @@ class ChatDataset(Dataset):
                             self.skipped["no_reply"] += 1
                             continue
                         self.short.append(n <= 2)
+                        self.group.append(record_group(task, r.get("source", "")))
                     else:
                         self.short.append(False)
+                        self.group.append(record_group(task))
                     self.index.append((f, start, task))
         if not self.index:
             raise ValueError(f"No chat data in {PROCESSED_DIR / split}. Run `friendlm dataset prepare`.")
@@ -293,13 +330,18 @@ class ChatDataset(Dataset):
         self._by_task: dict[str, list[int]] = {}
         for i, (_, _, t) in enumerate(self.index):
             self._by_task.setdefault(t, []).append(i)
+        self._by_group: dict[str, list[int]] = {}
+        for i, g in enumerate(self.group):
+            self._by_group.setdefault(g, []).append(i)
         self.replaced = 0
         self._mean_tokens: dict[str, float] | None = None
+        self._mean_group_tokens: dict[str, float] | None = None
 
     # ------------------------------------------------------------ sampling
-    def _within_task_weights(self, task: str) -> dict[int, float]:
-        """Uniform within a task, except short replies are down-weighted to <= MAX_SHORT_FRAC of draws."""
-        idx = self._by_task[task]
+    def _within_task_weights(self, task: str, idx: list[int] | None = None) -> dict[int, float]:
+        """Uniform within a task (or any index set), except short replies are down-weighted to
+        <= MAX_SHORT_FRAC of draws."""
+        idx = self._by_task[task] if idx is None else idx
         n_short = sum(self.short[i] for i in idx)
         n_long = len(idx) - n_short
         if n_short == 0 or n_long == 0 or n_short / len(idx) <= MAX_SHORT_FRAC:
@@ -347,6 +389,56 @@ class ChatDataset(Dataset):
                 w[i] = p_task * q
         z = sum(w) or 1.0
         return [x / z for x in w]
+
+    # ------------------------------------------------------------ capability-group sampling
+    def mean_group_tokens(self, per_group: int = 512, seed: int = 0) -> dict[str, float]:
+        """Expected assistant-target (loss-mask) tokens per draw from each group, measured with encode_fit,
+        so a group of long answers (CodeSearchNet) gets proportionally fewer draws."""
+        if self._mean_group_tokens is None:
+            rng = random.Random(seed)
+            out = {}
+            for g, idx in self._by_group.items():
+                w = self._within_task_weights(g, idx)
+                pick = rng.sample(idx, min(per_group, len(idx)))
+                tot = sum(w[i] for i in pick)
+                out[g] = sum(w[i] * sum(self.encode_fit(self.read(i))[1][1:]) for i in pick) / max(tot, 1e-12)
+            self._mean_group_tokens = out
+        return self._mean_group_tokens
+
+    def group_balanced_weights(self, targets: dict[str, float] | None = None,
+                               cap: float | None = None) -> list[float]:
+        """Per-record weights so each capability group supplies its target share of assistant-target tokens.
+        p(draw group g) ∝ target_g / mean_tokens_g; `cap` optionally clips any group's draw share."""
+        tt = dict(targets or SFT_GROUP_TARGETS)
+        present = {g: tt.get(g, 0.0) for g in self._by_group}
+        missing = [g for g, v in tt.items() if v > 0 and g not in self._by_group]
+        if missing:
+            import warnings
+            warnings.warn(f"SFT groups with a target but no data: {missing}; their share is redistributed")
+        z = sum(present.values()) or 1.0
+        mt = self.mean_group_tokens()
+        p = {g: (v / z) / max(mt[g], 1e-6) for g, v in present.items() if v > 0}
+        p = cap_draw_shares(p, cap) if cap else {g: v / sum(p.values()) for g, v in p.items()}
+        w = [0.0] * len(self.index)
+        for g, idx in self._by_group.items():
+            for i, q in self._within_task_weights(g, idx).items():
+                w[i] = p.get(g, 0.0) * q
+        s = sum(w) or 1.0
+        return [x / s for x in w]
+
+    def group_mix_report(self, weights: list[float], draws: int) -> dict[str, dict]:
+        """Expected draw share, epochs and assistant-target-token share per capability group."""
+        mt = self.mean_group_tokens()
+        rep, tok_tot = {}, 0.0
+        for g, idx in self._by_group.items():
+            p = sum(weights[i] for i in idx)
+            rep[g] = {"records": len(idx), "draw_share": round(p, 4),
+                      "expected_epochs": round(p * draws / len(idx), 2), "mean_sup_tokens": round(mt[g], 1),
+                      "_tok": p * mt[g]}
+            tok_tot += rep[g]["_tok"]
+        for g in rep:
+            rep[g]["token_share"] = round(rep[g].pop("_tok") / max(tok_tot, 1e-9), 4)
+        return rep
 
     def mix_report(self, weights: list[float], draws: int) -> dict[str, dict]:
         """Expected draws, records, epochs over the data and supervised-token share for `draws` samples."""
@@ -406,7 +498,9 @@ class ChatDataset(Dataset):
         ids, mask = self.encode_fit(r)
         tries = 0
         while sum(mask[1:]) == 0 and tries < 20:       # never return a sample with no supervised target
-            pool = self._by_task.get(self.index[i][2]) or range(len(self.index))
+            # replace from the same capability group, so a replacement never shifts the group mix
+            pool = self._by_group.get(self.group[i]) if self.group else None
+            pool = pool or self._by_task.get(self.index[i][2]) or range(len(self.index))
             i = pool[random.randrange(len(pool))]
             r = self.read(i)
             task = r.get("task", "friendly")
@@ -418,14 +512,18 @@ class ChatDataset(Dataset):
         mask = mask + [0] * pad
         t = torch.tensor(ids)
         m = torch.tensor(mask[1:])
+        g = self.group[i] if self.group else record_group(task, r.get("source", ""))
         return {"input_ids": t[:-1], "targets": t[1:], "loss_mask": m,
-                "task_id": TASK_INDEX.get(task, -1) if self.use_task_tokens else -1}, r
+                "task_id": TASK_INDEX.get(task, -1) if self.use_task_tokens else -1,
+                "group_id": SFT_GROUPS.index(g)}, r
 
 
 def collate(batch):
     out = {k: torch.stack([b[k] for b in batch]) for k in ("input_ids", "targets", "loss_mask")}
     tids = [b["task_id"] for b in batch]
     out["task_ids"] = None if any(t < 0 for t in tids) else torch.tensor(tids)
+    gids = [b.get("group_id", -1) for b in batch]
+    out["group_ids"] = None if any(g < 0 for g in gids) else torch.tensor(gids)
     return out
 
 

@@ -19,6 +19,7 @@ from krishna.data.cleaning import (ContaminationChecker, MinHashDeduper, detect_
                                    normalize,
                                    quality_score, scrub_pii)
 from krishna.data.kaggle_engine import is_eval_only
+from krishna.data.response_filter import record_problem
 
 CATEGORY_TO_TASK = {"pretrain": "pretrain", "friendly": "friendly", "information": "information",
                     "instruction": "information", "math": "math", "code": "code", "dsa": "dsa",
@@ -198,6 +199,13 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
                     else:
                         rec["task"] = rec_task
                         name = f"chat_{rec_task}"
+                        # Aggressive / threatening / insulting / malformed ASSISTANT replies are not positive
+                        # friendly examples; they are kept as negatives for CCRL and preference training.
+                        problem = record_problem(rec["messages"]) if rec_task == "friendly" else None
+                        if problem:
+                            rec["filter_reason"] = problem
+                            name = f"neg_{rec_task}"
+                            stats["dropped"][f"reply_filter_{problem}"] += 1
                     writer(split, name).write(json.dumps(rec, ensure_ascii=False) + "\n")
                     stats["records"][f"{split}/{name}"] += 1
                     stats["lang"][rec["lang"]] += 1

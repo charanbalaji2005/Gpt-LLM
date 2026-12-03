@@ -54,6 +54,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -232,7 +233,30 @@ def _rows(path: Path) -> Iterable[dict]:
             return
 
 
+_STSB_FILE = re.compile(r"^sts-(train|dev|test)\.csv$", re.I)
+
+
+def _parse_stsb(path: Path) -> list[dict]:
+    """The STS benchmark ships HEADERLESS tab-separated rows (genre, file, year, id, score, s1, s2[, sources]) with
+    unescaped quotes, so header-based column detection found no pairs (0 of 8,628 before 2026-12-04)."""
+    out = []
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if len(row) < 7:
+                continue
+            try:
+                score = max(0.0, min(1.0, float(row[4]) / 5.0))
+            except ValueError:
+                continue
+            s1, s2 = row[5].strip(), row[6].strip()
+            if s1 and s2:
+                out.append({"s1": s1, "s2": s2, "label": None, "score": score, "source": path.name})
+    return out
+
+
 def _parse_file(path: Path) -> list[dict]:
+    if _STSB_FILE.match(path.name):
+        return _parse_stsb(path)
     raw = []
     for row in _rows(path):
         s1, s2 = _pick(row, _S1), _pick(row, _S2)

@@ -59,6 +59,10 @@ def make_optimizer(model, tc: TrainConfig, device):
     return torch.optim.AdamW(groups, lr=tc.lr, betas=(0.9, 0.95), eps=1e-8, fused=device.type == "cuda")
 
 
+def sampler_seed(seed: int, start_step: int) -> int:
+    return seed if start_step == 0 else (seed * 1_000_003 + start_step) % (2**63 - 1)
+
+
 class InfiniteWeightedSampler(Sampler):
     """Endless weighted sampling with replacement, drawn in chunks of 4096 indices
     (torch's WeightedRandomSampler would pre-allocate all num_samples at once)."""
@@ -205,7 +209,10 @@ class Trainer:
         from rich.table import Table
 
         tc = self.tc
-        sampler = InfiniteWeightedSampler(sample_weights, seed=tc.seed) if sample_weights else None
+        # Seeded by (seed, start step): a fresh run is reproducible, and a resumed run continues with a new
+        # deterministic stream instead of replaying the draws the first run already trained on.
+        sampler = InfiniteWeightedSampler(sample_weights, seed=sampler_seed(tc.seed, self.step)) \
+            if sample_weights else None
         dl = DataLoader(train_ds, batch_size=tc.batch_size, sampler=sampler, shuffle=False,
                         collate_fn=collate, num_workers=0, pin_memory=self.device.type == "cuda")
         vl = DataLoader(val_ds, batch_size=tc.batch_size, shuffle=False, collate_fn=collate) if val_ds else None
@@ -213,8 +220,9 @@ class Trainer:
         self.model.train()
         it = iter(dl)
         t0, tokens_seen, hist = time.time(), 0, []
-        nonpad_seen, task_tokens, grad_norm = 0, {}, float("nan")
+        nonpad_seen, task_tokens, group_tokens, grad_norm = 0, {}, {}, float("nan")
         from krishna.config import TASKS
+        from krishna.training.data import SFT_GROUPS
         pad_id = getattr(train_ds, "tok", None).pad_id if hasattr(train_ds, "tok") else None
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -254,6 +262,10 @@ class Trainer:
                             per = b["loss_mask"].sum(1)
                             for tid, n in zip(b["task_ids"].tolist(), per.tolist()):
                                 task_tokens[TASKS[tid]] = task_tokens.get(TASKS[tid], 0) + int(n)
+                        if b.get("group_ids") is not None:     # consumed assistant-target tokens per group
+                            per = b["loss_mask"].sum(1)
+                            for gid, n in zip(b["group_ids"].tolist(), per.tolist()):
+                                group_tokens[SFT_GROUPS[gid]] = group_tokens.get(SFT_GROUPS[gid], 0) + int(n)
                     if self.scaler:
                         self.scaler.unscale_(self.opt)
                     grad_norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip))
@@ -307,13 +319,18 @@ class Trainer:
             summary = {"sup_tokens": tokens_seen, "nonpad_tokens": nonpad_seen, "steps": self.step,
                        "seconds": round(time.time() - t0, 1), "best_val": self.best_val,
                        "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3)
-                       if self.device.type == "cuda" else 0.0, "task_sup_tokens": task_tokens}
+                       if self.device.type == "cuda" else 0.0, "task_sup_tokens": task_tokens,
+                       "group_sup_tokens": group_tokens,
+                       "group_token_share": {g: round(n / max(1, sum(group_tokens.values())), 4)
+                                             for g, n in group_tokens.items()}}
             if getattr(train_ds, "replaced", None) is not None:
                 summary["replaced_empty_samples"] = train_ds.replaced
             tracking.log_metrics(run, self.step, **{k: v for k, v in summary.items()
                                                     if isinstance(v, (int, float))})
             for t, n in task_tokens.items():
                 tracking.log_metrics(run, self.step, **{f"sup_tokens_{t}": n})
+            for g, n in group_tokens.items():
+                tracking.log_metrics(run, self.step, **{f"sup_tokens_group_{g}": n})
             log(f"run summary: {summary}")
             self.summary = summary
             tracking.finish_run(run, status)

@@ -74,3 +74,17 @@ def test_prepare_maps_new_categories_and_excludes_replaced_sources():
     for src in ("ceshine/multinli-nyu", "mathurinache/proofwriter", "va6573/meld-text-data"):
         assert "exclude" in SOURCE_POLICY[src]
     assert "exclude" not in SOURCE_POLICY.get("cog/snli", {})
+
+
+def test_correction_recomputes_with_same_numbers():
+    rng = random.Random(3)
+    for _ in range(1000):
+        q, a, r, x, y, op = xt.arithmetic_ops(rng)
+        q2, a2, r2 = xt.correct_arith(rng, x, y, op)
+        assert r2 in {x + y, x - y, x * y} | ({x // y} if y and x % y == 0 else set())
+        assert r2 is not None and str(r2) in a2
+
+
+def test_greeting_regex():
+    assert xt.GREETING_RE.match("hi how are you today") and xt.GREETING_RE.match("Hello!")
+    assert not xt.GREETING_RE.match("highway robbery?")

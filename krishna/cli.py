@@ -1956,3 +1956,44 @@ def benchmark(checkpoint: Optional[Path] = None, size: str = "nano", prompts: in
     log(t)
     if dev.type == "cuda":
         log(f"peak VRAM {torch.cuda.max_memory_allocated() / 1e9:.3f} GB")
+
+
+# ---------------------------------------------------------------- CCRL (context-aware contrastive response learning)
+@train_app.command("contrastive-response")
+def train_contrastive_response(size: str = "knb-tiny", checkpoint: Optional[Path] = None, steps: int = 2000,
+                               batch: int = 8, k: int = typer.Option(4, help="negatives per context"),
+                               seq: int = 256, lr: float = 5e-5, tau: float = 0.1,
+                               lam: float = typer.Option(1.0, help="weight of the contrastive term"),
+                               eval_every: int = 250, eval_n: int = 150,
+                               max_lm_regress: float = typer.Option(0.05, help="reject if held-out LM loss rises more"),
+                               device: str = "auto"):
+    """CCRL: joint LM + InfoNCE on the model's own reply likelihood, so replies must depend on the message.
+    Starts from the SFT checkpoint, never overwrites it; writes {size}_ccrl/best.pt only if the gate passes."""
+    from krishna.training.ccrl import train_ccrl
+    ck = checkpoint or _ckpt_for(size, ("sft",))
+    res = train_ccrl(ck, _tok(), _device(device), C.CKPT_DIR / f"{size}_ccrl", steps=steps, batch=batch, k=k,
+                     seq=seq, lr=lr, tau=tau, lam=lam, eval_every=eval_every, eval_n=eval_n,
+                     max_lm_regress=max_lm_regress, log=log)
+    log(f"before {res['before']}\nbest   {res['best']}\naccepted: {res['accepted']}")
+
+
+@eval_app.command("context-sensitivity")
+def eval_context_sensitivity(size: str = "knb-tiny", checkpoint: Optional[Path] = None, n: int = 200,
+                             k: int = 10, seq: int = 256, split: str = "val", device: str = "auto"):
+    """Does the reply depend on the message? rank@1 among k replies, shuffled-context gain, generic-reply wins."""
+    from krishna.model.friendlm import FriendLM
+    from krishna.training.ccrl import evaluate_context_sensitivity
+    dev = _device(device)
+    cks = [checkpoint] if checkpoint else [p for st in ("sft", "memory", "ccrl")
+                                           if (p := C.CKPT_DIR / f"{size}_{st}" / "best.pt").exists()]
+    t = Table(title=f"context sensitivity ({split}, n={n}, k={k})")
+    for c in ("checkpoint", "rank@1", "MRR", "chance", "ctx gain", "gain>0", "generic beats true", "LM loss"):
+        t.add_column(c)
+    for ck in cks:
+        model, _ = FriendLM.load(ck, dev)
+        r = evaluate_context_sensitivity(model, _tok(), dev, split=split, n=n, k=k, seq=seq)
+        t.add_row(ck.parent.name, f"{r.get('rank1', 0):.2f}", f"{r.get('mrr', 0):.2f}", f"{r.get('chance', 0):.2f}",
+                  f"{r.get('ctx_gain', 0):+.3f}", f"{r.get('ctx_gain_pos_frac', 0):.0%}",
+                  f"{r.get('generic_beats_true', 0):.0%}", f"{r.get('lm_loss_true_reply', 0):.3f}")
+        del model
+    log(t)

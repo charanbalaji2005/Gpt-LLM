@@ -76,6 +76,9 @@ SOURCE_POLICY: dict[str, dict] = {
     "hf/smoltalk_magpie": {"max_records": 25000, "keep_lang": ["en"], "why": "large: cap"},
     "hf/tulu3_sft": {"max_records": 25000, "keep_lang": ["en"], "why": "large, multilingual: cap + English"},
     "hf/smoltalk2_if": {"max_records": 10000, "keep_lang": ["en"], "why": "instruction following: cap"},
+    # smol-smoltalk (880 MB, ~460k rows) is a re-mix of the same SmolTalk subsets as smoltalk_magpie/everyday:
+    # uncapped it alone would be ~3x the whole information task.
+    "hf/smol_smoltalk": {"max_records": 25000, "keep_lang": ["en"], "why": "large, overlaps smoltalk: cap"},
     "seerror/seerie-scam-safety-conversations-india": {
         "exclude": "helpline scripts were 13% of friendly SFT and pulled replies toward 'scam' topics"},
     "thedevastator/alpaca-instructions-word-level-classification": {

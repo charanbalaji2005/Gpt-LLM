@@ -188,7 +188,10 @@ def _split_of(path: Path) -> str | None:
                     ("test", "test")):
         if key in path.name.lower():
             return sp
-    return "test" if "/test" in name else ("val" if "/dev" in name or "/val" in name else None)
+    # Only the folder that holds the file counts: checking the whole absolute path sent every pair under e.g.
+    # .../test_x/... or C:/dev/... to one split (audit 2026-12-04).
+    parent = path.parent.name.lower()
+    return "test" if parent.startswith("test") else ("val" if parent.startswith(("dev", "val")) else None)
 
 
 def _rows(path: Path) -> Iterable[dict]:
@@ -265,7 +268,9 @@ def _parse_file(path: Path) -> list[dict]:
         raw.append((s1.strip(), s2.strip(), _pick(row, _LAB), _pick(row, _SCORE)))
     if not raw:
         return []
-    is_sts = "sts" in path.as_posix().lower() or "sick" in path.as_posix().lower()
+    # file / dataset-folder name only: "sts" also occurs in unrelated folder names (tests, posts, contests)
+    nm = f"{path.parent.name}/{path.name}".lower()
+    is_sts = "sts" in nm or "sick" in nm
     labs = [x[2] for x in raw if x[2] is not None]
 
     def _num(v):
@@ -1193,11 +1198,11 @@ def heldout_lm_loss(model, tok, device, n: int = 64, seq: int = 256, data_dir: P
         items = []
     nll = tok_n = 0.0
     for i in range(0, len(items), 8):
-        seqs = [ccrl.encode_candidate(tok, it, it["reply"], seq) for it in items[i:i + 8]]
-        seqs = [s for s in seqs if sum(s[1]) > 0]
-        if not seqs:
+        kept = [(it, ccrl.encode_candidate(tok, it, it["reply"], seq)) for it in items[i:i + 8]]
+        kept = [(it, s) for it, s in kept if sum(s[1]) > 0]          # task ids stay aligned with kept items
+        if not kept:
             continue
-        _, nl, nt = ccrl.score_sequences(model, seqs, [ccrl._task_id(it["task"]) for it in items[i:i + len(seqs)]],
+        _, nl, nt = ccrl.score_sequences(model, [s for _, s in kept], [ccrl._task_id(it["task"]) for it, _ in kept],
                                          tok.pad_id, device)
         nll += float(nl.sum())
         tok_n += float(nt.sum())

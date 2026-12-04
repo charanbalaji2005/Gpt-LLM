@@ -55,7 +55,8 @@ def _write(d, name, recs):
 
 
 def test_long_code_answers_do_not_dominate_target_tokens(tmp_path, tok):
-    code = "def f(x):\n    return " + " + ".join(f"x*{i}" for i in range(60))
+    # ~10x longer than the chat replies but inside the 256-token window (replies cut by the window are redrawn)
+    code = "def f(x):\n    return " + " + ".join(f"x*{i}" for i in range(25))
     _write(tmp_path, "code", [{"type": "chat", "task": "code", "source": "a/code",
                                 "messages": [{"role": "user", "content": f"Write function {i}"},
                                              {"role": "assistant", "content": code + f"  # {i}"}]}

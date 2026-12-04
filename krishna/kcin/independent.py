@@ -58,8 +58,10 @@ BLOCKED_ENTRY_POINTS: tuple[tuple[str, str], ...] = (
 CKPT_PREFERENCE = ("kcin", "kcin_mt", "ccrl", "hcce", "brain", "memory", "sft")
 
 
-class NeuralOnlyViolation(RuntimeError):
-    """A tool / retrieval / transcript / code-execution path was called in neural-only mode."""
+class NeuralOnlyViolation(BaseException):
+    """A tool / retrieval / transcript / code-execution path was called in neural-only mode.
+    BaseException on purpose: tool paths wrap calls in `except Exception` (score_task_items, the engine's web and
+    index paths), which silently swallowed a RuntimeError and turned a forbidden tool call into a wrong answer."""
 
 
 def _resolve(mod: str, path: str):

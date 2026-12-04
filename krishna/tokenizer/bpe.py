@@ -107,7 +107,8 @@ class KrishnaTokenizer:
                     add([S["<TOOL_RESULT>"], S["<DOC>"]] + self.encode(context) + [self.end_turn_id])
             elif m["role"] == "assistant":
                 add([S["<ASSISTANT>"]] + ([task_tok] if task_tok is not None else []))
-                add(self.encode(m["content"]) + [self.end_turn_id], train=True)
+                # train=False on a message keeps it as context without loss (e.g. a human-life claim).
+                add(self.encode(m["content"]) + [self.end_turn_id], train=m.get("train", True))
         if add_generation_prompt:
             add([S["<ASSISTANT>"]] + ([task_tok] if task_tok is not None else []))
         else:

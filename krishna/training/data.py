@@ -290,9 +290,19 @@ class ChatDataset(Dataset):
 
     def __init__(self, tok: KrishnaTokenizer, split: str, seq_len: int,
                  tasks: list[str] | None = None, use_task_tokens: bool = True, data_dir: Path | None = None,
-                 filter_records: bool = True):
+                 filter_records: bool = True, mask_persona_claims: bool = True,
+                 require_complete_reply: bool = True):
         from krishna.data.cleaning import has_placeholder
         self.tok, self.seq_len, self.use_task_tokens = tok, seq_len, use_task_tokens
+        # Root causes from the run-17 samples (2026-12-04):
+        #  * mask_persona_claims: assistant turns claiming a human life ("i am a nurse", "just got home from work")
+        #    stay as context but get no loss (krishna.data.persona_filter).
+        #  * require_complete_reply: a sample whose final supervised reply is cut by the window (33-44% of code /
+        #    friendly at seq 384) is redrawn, so the model always sees replies END; truncated targets taught it
+        #    to run on and never close code.
+        self.mask_persona_claims, self.require_complete_reply = mask_persona_claims, require_complete_reply
+        self.persona_turns_masked = 0
+        self.incomplete_redrawn = 0
         self.index: list[tuple[Path, int, str]] = []
         self.short: list[bool] = []
         self.group: list[str] = []
@@ -359,7 +369,9 @@ class ChatDataset(Dataset):
                 w = self._within_task_weights(t)
                 pick = rng.sample(idx, min(per_task, len(idx)))
                 tot = sum(w[i] for i in pick)
-                out[t] = sum(w[i] * sum(self.encode_fit(self.read(i))[1][1:]) for i in pick) / max(tot, 1e-12)
+                vals = {i: self._sup_tokens_if_usable(i) for i in pick}     # unusable samples are redrawn
+                ok = [i for i in pick if vals[i] > 0] or pick
+                out[t] = sum(w[i] * vals[i] for i in ok) / max(sum(w[i] for i in ok), 1e-12)
             self._mean_tokens = out
         return self._mean_tokens
 
@@ -401,7 +413,9 @@ class ChatDataset(Dataset):
                 w = self._within_task_weights(g, idx)
                 pick = rng.sample(idx, min(per_group, len(idx)))
                 tot = sum(w[i] for i in pick)
-                out[g] = sum(w[i] * sum(self.encode_fit(self.read(i))[1][1:]) for i in pick) / max(tot, 1e-12)
+                vals = {i: self._sup_tokens_if_usable(i) for i in pick}     # unusable samples are redrawn
+                ok = [i for i in pick if vals[i] > 0] or pick
+                out[g] = sum(w[i] * vals[i] for i in ok) / max(sum(w[i] for i in ok), 1e-12)
             self._mean_group_tokens = out
         return self._mean_group_tokens
 
@@ -486,8 +500,26 @@ class ChatDataset(Dataset):
 
     def encode_fit(self, r: dict) -> tuple[list[int], list[int]]:
         """Encode a record so the assistant reply survives truncation (shared with the memory stage)."""
-        return fit_chat(self.tok, r["messages"], r.get("task", "friendly") if self.use_task_tokens else None,
+        msgs = r["messages"]
+        if self.mask_persona_claims:
+            from krishna.data.persona_filter import mark_persona_turns
+            msgs, n = mark_persona_turns(msgs)
+            self.persona_turns_masked += n
+        return fit_chat(self.tok, msgs, r.get("task", "friendly") if self.use_task_tokens else None,
                         r.get("context"), self.seq_len)
+
+    def usable(self, ids: list[int], mask: list[int]) -> bool:
+        """Has supervised tokens and (if required) the last supervised token is <END_TURN>: the reply is whole."""
+        if sum(mask[1:]) == 0:
+            return False
+        if not self.require_complete_reply:
+            return True
+        last = max(p for p, m in enumerate(mask) if m)
+        return ids[last] == self.tok.end_turn_id
+
+    def _sup_tokens_if_usable(self, i: int) -> int:
+        ids, mask = self.encode_fit(self.read(i))
+        return sum(mask[1:]) if self.usable(ids, mask) else 0
 
     def __getitem__(self, i):
         return self.item_with_record(i)[0]
@@ -497,7 +529,9 @@ class ChatDataset(Dataset):
         task = r.get("task", "friendly")
         ids, mask = self.encode_fit(r)
         tries = 0
-        while sum(mask[1:]) == 0 and tries < 20:       # never return a sample with no supervised target
+        while not self.usable(ids, mask) and tries < 20:   # no target, or a reply cut by the window: redraw
+            if sum(mask[1:]):
+                self.incomplete_redrawn += 1
             # replace from the same capability group, so a replacement never shifts the group mix
             pool = self._by_group.get(self.group[i]) if self.group else None
             pool = pool or self._by_task.get(self.index[i][2]) or range(len(self.index))

@@ -38,6 +38,9 @@ class Hit:
     bm25_rank: int | None
     dense_rank: int | None
     coverage: float
+    wcoverage: float = -1.0          # IDF-weighted query-term coverage (-1: not computed)
+    salient: bool = True             # matched query terms are central to the chunk (lead or repeated)
+    n_query_terms: int = 0
 
 
 def read_document(path: Path) -> str:
@@ -153,12 +156,22 @@ class KnowledgeIndex:
             for r, i in enumerate(ranking):
                 fused[i] = fused.get(i, 0.0) + 1.0 / (rrf_k + r + 1)
         q_terms = set(terms(query))
+        idf = getattr(self.bm25, "idf", {}) or {}
+        max_idf = max(idf.values(), default=1.0)
+        w = {t: idf.get(t, max_idf) for t in q_terms}       # a term absent from the corpus weighs the most
         hits = []
         for i, s in fused.items():
             c = self.chunks[i]
-            cov = len(q_terms & set(terms(c.text))) / max(1, len(q_terms))
-            rerank = s * (0.5 + cov)                       # light reranker: reward query-term coverage
-            hits.append(Hit(c, rerank, bm.index(i) if i in bm else None, dn.index(i) if i in dn else None, cov))
+            ct = terms(c.text)
+            cset = set(ct)
+            matched = q_terms & cset
+            cov = len(matched) / max(1, len(q_terms))
+            wcov = sum(w[t] for t in matched) / max(1e-9, sum(w.values()))
+            lead = set(ct[:5])                             # a definition / lead names its subject first
+            salient = bool(matched) and all(t in lead or ct.count(t) >= 2 for t in matched)
+            rerank = s * (0.5 + wcov)                      # light reranker: reward IDF-weighted coverage
+            hits.append(Hit(c, rerank, bm.index(i) if i in bm else None, dn.index(i) if i in dn else None, cov,
+                            wcov, salient, len(q_terms)))
         hits.sort(key=lambda h: -h.score)
         out: list[Hit] = []
         for h in hits:                                     # near-duplicate passage removal
@@ -172,14 +185,29 @@ class KnowledgeIndex:
 
 
 def confidence(hits: list[Hit]) -> float:
-    """0..1 retrieval confidence used by the AHMRR controller."""
+    """0..1 retrieval confidence used by the AHMRR controller.
+
+    Audit 2026-12-04: the old score was plain term coverage * agreement + 0.1 for having hits. "What is RAG?" has
+    ONE content term, so any passage containing "rag" anywhere had coverage 1.0 -> 0.70, and unrelated HotpotQA
+    passages were injected as evidence. Now:
+      * IDF-weighted coverage (rare query terms matter, a term the corpus never contains counts against it)
+      * salience: matched terms must be central to the passage (among its first 5 content terms or
+        repeated); a passing mention is scaled by 0.35
+      * single-term queries are ambiguous by construction: capped at 0.5 unless BM25 and dense agree
+      * no bonus for merely returning hits."""
     if not hits:
         return 0.0
     top = hits[0]
-    if top.coverage == 0:
+    cov = top.wcoverage if top.wcoverage >= 0 else top.coverage
+    if cov <= 0:
         return 0.0
-    agree = 1.0 if (top.bm25_rank is not None and top.dense_rank is not None) else 0.6
-    return round(min(1.0, top.coverage * agree + 0.1 * min(len(hits), 3) / 3), 3)
+    both = top.bm25_rank is not None and top.dense_rank is not None
+    c = cov * (1.0 if both else 0.6)
+    if not top.salient:
+        c *= 0.35
+    if top.n_query_terms == 1 and not both:
+        c = min(c, 0.5)
+    return round(min(1.0, c), 3)
 
 
 def budget_context(hits: list[Hit], tok, max_tokens: int = 220) -> tuple[str, list[Hit]]:

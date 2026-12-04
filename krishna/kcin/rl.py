@@ -53,12 +53,71 @@ class RLConfig:
     max_new_tokens: int = 48
     seq: int = 256
     task: str = "reasoning"
+    # ---- unified RL extensions (all OFF by default: behaviour above is unchanged)
+    process_weight: float = 0.0       # >0: reward = combine(outcome, step-level process score)  (process_reward)
+    anchor_weight: float = 0.0        # >0: + assistant-token NLL on real SFT chats (keeps conversation ability)
+    anchor_batch: int = 4
+    align_weight: float = 0.0         # >0: + multilingual InfoNCE on parallel pairs (training/multilingual)
+    align_batch: int = 16
+    grad_combine: str = "sum"         # 'sum' | 'pcgrad' | 'cagrad'  (training/grad_conflict)
 
     def __post_init__(self):
         if self.algo not in ALGOS:
             raise ValueError(f"algo must be one of {ALGOS}, got {self.algo!r}")
         if self.reward_norm not in ("running", "none"):
             raise ValueError("reward_norm must be 'running' or 'none'")
+        if self.grad_combine not in ("sum", "pcgrad", "cagrad"):
+            raise ValueError("grad_combine must be 'sum', 'pcgrad' or 'cagrad'")
+
+
+STEP_HINT = " Show each calculation as an equation on its own line."
+
+
+def task_prompt(t, cfg: "RLConfig") -> str:
+    """The prompt the policy sees; with process supervision on, step domains ask for written equations."""
+    from krishna.training.process_reward import STEP_DOMAINS
+    return t.prompt + (STEP_HINT if cfg.process_weight > 0 and t.domain in STEP_DOMAINS else "")
+
+
+class ChatSampler:
+    """Random (prompt messages, assistant reply) pairs from processed SFT chats, read by random byte seek so the
+    multi-hundred-MB files are never loaded. Used as the language ANCHOR objective during RL."""
+
+    def __init__(self, tasks=("friendly", "information"), split: str = "train", data_dir: Path | None = None,
+                 seed: int = 0):
+        from krishna.config import ROOT
+        d = Path(data_dir or ROOT / "datasets" / "processed") / split
+        self.files = [d / f"chat_{t}.jsonl" for t in tasks if (d / f"chat_{t}.jsonl").exists()]
+        self.rng = random.Random(seed)
+
+    def __bool__(self):
+        return bool(self.files)
+
+    def sample(self, n: int) -> list[tuple[list[dict], str]]:
+        import os
+        out, tries = [], 0
+        while self.files and len(out) < n and tries < n * 20:
+            tries += 1
+            f = self.rng.choice(self.files)
+            with open(f, "rb") as fh:
+                off = self.rng.randrange(max(1, os.path.getsize(f)))
+                fh.seek(off)
+                if off:
+                    fh.readline()                    # skip the partial line
+                line = fh.readline()
+            try:
+                msgs = json.loads(line).get("messages") or []
+            except ValueError:
+                continue
+            if len(msgs) >= 2 and msgs[-1].get("role") == "assistant" and msgs[-1].get("content"):
+                out.append((msgs[:-1], msgs[-1]["content"]))
+        return out
+
+
+def response_nll(model, tok, items, seq: int, device, task: str = "friendly") -> torch.Tensor:
+    """Mean assistant-token NLL of `items` (prompt messages, reply)."""
+    lp, m = token_logps(model, tok, items, seq, device, task)
+    return -(lp * m).sum() / m.sum().clamp(min=1)
 
 
 class RunningStats:
@@ -150,28 +209,60 @@ def rollout(policy, tok, tasks, cfg: RLConfig, step: int):
     """cfg.group samples per task, rewarded by the deterministic verifier. Returns items, rewards [P,G], meta."""
     from krishna.inference.generate import GenConfig
     from krishna.training.preference import _sample
+    from krishna.training import process_reward as PR
     from krishna.training.selfplay import verify
-    items, R, texts, fmt, lens, trunc = [], [], [], [], [], []
+    items, R, texts, fmt, lens, trunc, outcome, proc = [], [], [], [], [], [], [], []
     for pi, t in enumerate(tasks):
         row = []
+        prompt = task_prompt(t, cfg)
         for g in range(cfg.group):
             gc = GenConfig(max_new_tokens=cfg.max_new_tokens, temperature=cfg.temperature,
                            seed=step * 7919 + pi * 131 + g)
-            o = _sample(policy, tok, t.prompt, gc, task=cfg.task)
+            o = _sample(policy, tok, prompt, gc, task=cfg.task)
             r, det = verify(t, o)
+            outcome.append(r)
+            if cfg.process_weight > 0:
+                ps = PR.score(t, o)
+                if ps.score is not None:
+                    proc.append(ps.score)
+                r = PR.combine(r, ps, cfg.process_weight)
             row.append(r)
-            items.append(([{"role": "user", "content": t.prompt}], o or "."))
+            items.append(([{"role": "user", "content": prompt}], o or "."))
             texts.append(o)
             fmt.append(float(det.get("format", det.get("parsed", True)) is not False))
             n = len(tok.encode(o)) if o else 0
             lens.append(n)
             trunc.append(float(n >= cfg.max_new_tokens - 1))
         R.append(row)
-    return items, torch.tensor(R, dtype=torch.float), {"texts": texts, "format": fmt, "lens": lens, "trunc": trunc}
+    return items, torch.tensor(R, dtype=torch.float), {"texts": texts, "format": fmt, "lens": lens, "trunc": trunc,
+                                                       "outcome": outcome, "process": proc}
 
 
-def rl_step(policy, ref, opt, tok, tasks, cfg: RLConfig, state: RLState, device, step: int = 0) -> dict:
-    """One RL update on fresh rollouts. Returns monitoring stats (reward, kl, entropy, lengths, grad norm, ...)."""
+def _apply(policy, opt, losses: dict, cfg: RLConfig, monitor=None, rng=None) -> tuple[float, dict]:
+    """Backward + step. One objective (or grad_combine='sum'): plain backward. Several objectives with
+    pcgrad/cagrad: per-objective gradients on the trainable parameters are combined (gradient-conflict
+    mitigation); pairwise cosines are returned either way when there are >= 2 objectives."""
+    from krishna.training import grad_conflict as GC
+    params = [p for p in policy.parameters() if p.requires_grad]
+    opt.zero_grad(set_to_none=True)
+    cos = {}
+    if len(losses) == 1 or (cfg.grad_combine == "sum" and monitor is None):
+        sum(losses.values()).backward()
+    else:
+        names = list(losses)
+        grads = {k: GC.flat_grads(losses[k], params, retain_graph=i < len(names) - 1) for i, k in enumerate(names)}
+        cos = monitor.record(grads) if monitor is not None else GC.cosine_matrix(grads)
+        GC.assign(params, GC.combine(grads, cfg.grad_combine, rng))
+    gn = float(torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm))
+    opt.step()
+    return gn, cos
+
+
+def rl_step(policy, ref, opt, tok, tasks, cfg: RLConfig, state: RLState, device, step: int = 0,
+            aux=None, monitor=None, rng=None) -> dict:
+    """One RL update on fresh rollouts. Returns monitoring stats (reward, kl, entropy, lengths, grad norm, ...).
+    `aux()` -> {name: weighted loss} adds extra objectives (language anchor, multilingual alignment) that are
+    combined with the RL loss according to cfg.grad_combine."""
     items, R, meta = rollout(policy, tok, tasks, cfg, step)
     A = compute_advantages(R, cfg, state).to(device)
     policy.eval()                                    # dropout off: old/new log-probs comparable; grads still flow
@@ -180,15 +271,16 @@ def rl_step(policy, ref, opt, tok, tasks, cfg: RLConfig, state: RLState, device,
         old_lp, _ = token_logps(policy, tok, items, cfg.seq, device, cfg.task)
     epochs = cfg.ppo_epochs if cfg.algo == "ppo" else 1
     gn = kl = ent = pg = clipfrac = 0.0
+    cos, aux_vals = {}, {}
     for _ in range(epochs):
         lp, m, e = token_logps(policy, tok, items, cfg.seq, device, cfg.task, with_entropy=True)
         pl = policy_loss(lp, old_lp, m, A, cfg)
         k = kl_k3(lp, ref_lp, m)
-        loss = pl + cfg.kl_coef * k - cfg.entropy_coef * e.mean()
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        gn = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm))
-        opt.step()
+        losses = {"rl": pl + cfg.kl_coef * k - cfg.entropy_coef * e.mean()}
+        if aux is not None:
+            losses.update(aux())
+        aux_vals = {f"loss_{n}": float(v) for n, v in losses.items() if n != "rl"}
+        gn, cos = _apply(policy, opt, losses, cfg, monitor, rng)
         with torch.no_grad():
             ratio = (lp - old_lp).exp()
             clipfrac = float((((ratio - 1).abs() > cfg.clip_eps).float() * m).sum() / m.sum().clamp(min=1))
@@ -199,7 +291,11 @@ def rl_step(policy, ref, opt, tok, tasks, cfg: RLConfig, state: RLState, device,
             "adv_abs": float(A.abs().mean()), "len": sum(meta["lens"]) / len(meta["lens"]), "lens": meta["lens"],
             "trunc_frac": sum(meta["trunc"]) / len(meta["trunc"]), "format_rate": sum(meta["format"]) / len(texts),
             "unique_frac": len(set(texts)) / max(1, len(texts)),
-            "reward_running_mean": state.stats.mean, "reward_running_std": state.stats.std}
+            "reward_running_mean": state.stats.mean, "reward_running_std": state.stats.std,
+            "outcome": sum(meta["outcome"]) / max(1, len(meta["outcome"])),
+            "outcomes": meta["outcome"],
+            "process": (sum(meta["process"]) / len(meta["process"])) if meta["process"] else None,
+            "grad_cos": cos, **aux_vals}
 
 
 class RewardHackingMonitor:
@@ -256,18 +352,25 @@ class RewardHackingMonitor:
 
 @torch.no_grad()
 def heldout_accuracy(model, tok, n: int, difficulty: int = 1, domains: list[str] | None = None, seed: int = 10_000,
-                     max_new_tokens: int = 48, task: str = "reasoning") -> dict:
-    """Greedy decoding on verifier-generated tasks from a seed range never used in training."""
+                     max_new_tokens: int = 48, task: str = "reasoning", process: bool = False) -> dict:
+    """Greedy decoding on verifier-generated tasks from a seed range never used in training. `process=True` uses
+    the step-format prompt (as in training with process supervision) and also reports step correctness."""
     from krishna.inference.generate import GenConfig
+    from krishna.training import process_reward as PR
     from krishna.training.preference import _sample
     from krishna.training.selfplay import task_batch, verify
     model.eval()
     ts = task_batch(n, difficulty, domains, seed=seed)
     g0 = GenConfig(max_new_tokens=max_new_tokens, temperature=0.0)
-    per, ok, fmt, lens = {}, 0.0, 0, []
+    per, ok, fmt, lens, steps = {}, 0.0, 0, [], []
     for t in ts:
-        o = _sample(model, tok, t.prompt, g0, task=task)
+        prompt = t.prompt + (STEP_HINT if process and t.domain in PR.STEP_DOMAINS else "")
+        o = _sample(model, tok, prompt, g0, task=task)
         r, det = verify(t, o)
+        if process:
+            ps = PR.score(t, o)
+            if ps.score is not None:
+                steps.append(ps.score)
         ok += r
         fmt += det.get("format", det.get("parsed", True)) is not False
         lens.append(len(o.split()))
@@ -275,9 +378,24 @@ def heldout_accuracy(model, tok, n: int, difficulty: int = 1, domains: list[str]
         d[0] += r
         d[1] += 1
     n = max(1, len(ts))
-    return {"accuracy": round(ok / n, 4), "format_rate": round(fmt / n, 4),
-            "mean_words": round(sum(lens) / n, 2), "n": len(ts),
-            "per_domain": {k: round(a / c, 4) for k, (a, c) in sorted(per.items())}}
+    out = {"accuracy": round(ok / n, 4), "format_rate": round(fmt / n, 4),
+           "mean_words": round(sum(lens) / n, 2), "n": len(ts),
+           "per_domain": {k: round(a / c, 4) for k, (a, c) in sorted(per.items())}}
+    if process:
+        out["step_correctness"] = round(sum(steps) / len(steps), 4) if steps else None
+        out["step_scored"] = len(steps)
+    return out
+
+
+def heldout_levels(model, tok, n: int, levels, domains, seed: int, max_new_tokens: int, task: str,
+                   process: bool) -> dict:
+    """Held-out accuracy at several difficulty levels (curriculum runs); 'accuracy' = mean over levels."""
+    per = {lv: heldout_accuracy(model, tok, max(1, n // len(levels)), lv, domains, seed + lv, max_new_tokens, task,
+                                process) for lv in levels}
+    sc = [v["step_correctness"] for v in per.values() if v.get("step_correctness") is not None]
+    return {"accuracy": round(sum(v["accuracy"] for v in per.values()) / len(per), 4),
+            "step_correctness": round(sum(sc) / len(sc), 4) if sc else None,
+            "per_level": per}
 
 
 def _resolve(size: str, ckpt_dir: Path | None, init: Path | None, stages=("sft",)) -> Path:
@@ -298,14 +416,30 @@ def train_kcin_rl(size: str = "knb-tiny", steps: int = 100, algo: str = "grpo", 
                   temperature: float = 0.9, max_new_tokens: int = 48, seq: int = 256, difficulty: int = 1,
                   domains: list[str] | None = None, eval_n: int = 64, max_regress: float = 0.03,
                   init: Path | None = None, ckpt_dir: Path | None = None, out_name: str = "kcin_rl", tok=None,
-                  device: str = "auto", data_dir: Path | None = None, seed: int = 0, log=print) -> dict:
+                  device: str = "auto", data_dir: Path | None = None, seed: int = 0, log=print,
+                  curriculum: bool = False, max_level: int = 5, process_weight: float = 0.0,
+                  anchor_weight: float = 0.0, anchor_batch: int = 4, align_weight: float = 0.0,
+                  align_batch: int = 16, grad_combine: str = "sum", warmup_steps: int = 0) -> dict:
     """RL from `checkpoints/<size>_sft/best.pt` (or `init`). Writes `<size>_<out_name>/best.pt` ONLY if held-out
     verified accuracy does not fall, held-out SFT loss regresses <= `max_regress` (relative, any task) and no
-    reward-hacking signal fires; otherwise `rejected.pt`. The init checkpoint is never written."""
+    reward-hacking signal fires; otherwise `rejected.pt`. The init checkpoint is never written.
+
+    Unified-RL options (all off by default):
+      curriculum     adaptive difficulty + learning-progress domain sampling (training/curriculum), starting at
+                     `difficulty`; held-out accuracy is then measured at levels 1..3 (mean)
+      process_weight step-level verified rewards (training/process_reward)
+      warmup_steps   supervised steps on programmatic step-by-step solutions before RL (step format)
+      anchor_weight  language anchor: NLL on real SFT chats, so RL does not erode conversation
+      align_weight   multilingual InfoNCE on datasets/multilingual/parallel.jsonl
+      grad_combine   'pcgrad' / 'cagrad' resolve conflicting gradients between these objectives ('sum' = off)"""
     from krishna.config import CKPT_DIR
     from krishna.evaluation.diagnostics import sft_val_loss
     from krishna.model.friendlm import FriendLM
-    from krishna.training.selfplay import task_batch
+    from krishna.training import grad_conflict as GC
+    from krishna.training import multilingual as ML
+    from krishna.training import process_reward as PR
+    from krishna.training.curriculum import CurriculumScheduler
+    from krishna.training.selfplay import DOMAINS, make_task, task_batch
     from krishna.training.trainer import pick_device
     if tok is None:
         from krishna.tokenizer.bpe import KrishnaTokenizer
@@ -313,7 +447,10 @@ def train_kcin_rl(size: str = "knb-tiny", steps: int = 100, algo: str = "grpo", 
     dev = pick_device(device) if isinstance(device, str) else device
     cfg = RLConfig(algo=algo, group=group, prompts_per_step=prompts_per_step, ppo_epochs=ppo_epochs,
                    clip_eps=clip_eps, kl_coef=kl_coef, entropy_coef=entropy_coef, reward_norm=reward_norm,
-                   temperature=temperature, max_new_tokens=max_new_tokens, seq=seq)
+                   temperature=temperature, max_new_tokens=max_new_tokens, seq=seq, process_weight=process_weight,
+                   anchor_weight=anchor_weight, anchor_batch=anchor_batch, align_weight=align_weight,
+                   align_batch=align_batch, grad_combine=grad_combine)
+    process = process_weight > 0
     init_ck = _resolve(size, ckpt_dir, init)
     out = Path(ckpt_dir or CKPT_DIR) / f"{size}_{out_name}"
     if out.resolve() == init_ck.parent.resolve():
@@ -325,29 +462,99 @@ def train_kcin_rl(size: str = "knb-tiny", steps: int = 100, algo: str = "grpo", 
     for p in ref.parameters():
         p.requires_grad_(False)
     held_seed = 10_000 + seed
-    ev0 = heldout_accuracy(policy, tok, eval_n, difficulty, domains, held_seed, max_new_tokens, cfg.task)
+    doms = list(domains or DOMAINS)
+
+    def held(model):
+        if curriculum:
+            return heldout_levels(model, tok, eval_n, (1, 2, 3), domains, held_seed, max_new_tokens, cfg.task, process)
+        return heldout_accuracy(model, tok, eval_n, difficulty, domains, held_seed, max_new_tokens, cfg.task, process)
+
+    ev0 = held(policy)
     lm0 = sft_val_loss(policy, tok, max_batches=8, data_dir=data_dir)
+    chats = ChatSampler(data_dir=data_dir, seed=seed) if anchor_weight > 0 else None
+    if anchor_weight > 0 and not chats:
+        log("[kcin-rl] anchor_weight > 0 but no processed chat files: anchor off")
+    pairs = ML.load_pairs() if align_weight > 0 else []
+    if align_weight > 0 and not pairs:
+        log("[kcin-rl] align_weight > 0 but no parallel pairs (friendlm train multilingual-pairs): alignment off")
+    held_pairs, train_pairs = pairs[-512:], pairs[:-512] or pairs
+    al0 = ML.retrieval_acc(policy, tok, held_pairs) if held_pairs else None
     log(f"[kcin-rl] init {init_ck} · held-out {ev0} · sft-val {lm0}")
     opt = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
     state, mon, t0 = RLState(), RewardHackingMonitor(), time.time()
+    cmon, grng, arng = GC.ConflictMonitor(), random.Random(seed), random.Random(seed + 2)
+    cur = CurriculumScheduler(doms, start_level=difficulty, max_level=max_level, seed=seed) if curriculum else None
+
+    def aux():
+        out = {}
+        if chats:
+            out["anchor"] = anchor_weight * response_nll(policy, tok, chats.sample(anchor_batch), seq, dev, "friendly")
+        if pairs and align_weight > 0:
+            out["align"] = align_weight * ML.alignment_loss(policy, tok,
+                                                            arng.sample(train_pairs, min(align_batch, len(train_pairs))))
+        return out
+
+    # supervised warm-up: programmatic step-by-step solutions teach the format that process supervision scores
+    step_doms = [d for d in doms if d in PR.STEP_DOMAINS]
+    wrng = random.Random(seed + 1)
+    for w in range(warmup_steps if step_doms else 0):
+        policy.train()
+        items = []
+        for _ in range(8):
+            t = make_task(wrng.choice(step_doms), wrng.randint(1, 3), wrng)
+            ref_text = PR.reference_steps(t)
+            if ref_text:
+                items.append(([{"role": "user", "content": t.prompt + STEP_HINT}], ref_text))
+        losses = {"warmup": response_nll(policy, tok, items, seq, dev, cfg.task), **aux()}
+        _apply(policy, opt, losses, cfg, None, grng)
+        if (w + 1) % 25 == 0:
+            log(f"[kcin-rl] warm-up {w + 1}/{warmup_steps} nll {float(losses['warmup']):.3f}")
+
     for step in range(steps):
-        tasks = task_batch(prompts_per_step, difficulty, domains, seed=seed * 7919 + step)
-        h = rl_step(policy, ref, opt, tok, tasks, cfg, state, dev, step)
+        if cur is not None:
+            rng = random.Random(seed * 7919 + step)
+            picks = cur.sample(prompts_per_step)
+            tasks = [make_task(d, lv, rng) for d, lv in picks]
+        else:
+            tasks = task_batch(prompts_per_step, difficulty, domains, seed=seed * 7919 + step)
+        use_aux = chats or (pairs and align_weight > 0)
+        h = rl_step(policy, ref, opt, tok, tasks, cfg, state, dev, step, aux=aux if use_aux else None,
+                    monitor=cmon if use_aux else None, rng=grng)
+        if cur is not None:
+            outs = h["outcomes"]
+            for i, t in enumerate(tasks):
+                for r in outs[i * cfg.group:(i + 1) * cfg.group]:
+                    cur.update(t.domain, t.difficulty, r)
+            h["levels"] = dict(cur.level)
         mon.update(h)
         if (step + 1) % 10 == 0 or step == 0:
+            extra_log = ""
+            if cur is not None:
+                extra_log += f" levels {h['levels']}"
+            if h.get("process") is not None:
+                extra_log += f" steps {h['process']:.2f}"
+            if h.get("grad_cos"):
+                extra_log += f" cos {({k: round(v, 2) for k, v in h['grad_cos'].items()})}"
             log(f"[kcin-rl] {algo} {step + 1}/{steps} reward {h['reward']:.3f} kl {h['kl']:.4f} "
                 f"entropy {h['entropy']:.2f} len {h['len']:.1f} unique {h['unique_frac']:.2f} "
-                f"clip {h['clip_frac']:.2f} gnorm {h['grad_norm']:.2f} ({(time.time() - t0) / (step + 1):.1f}s/step)")
-    ev1 = heldout_accuracy(policy, tok, eval_n, difficulty, domains, held_seed, max_new_tokens, cfg.task)
+                f"clip {h['clip_frac']:.2f} gnorm {h['grad_norm']:.2f}{extra_log} "
+                f"({(time.time() - t0) / (step + 1):.1f}s/step)")
+    ev1 = held(policy)
     lm1 = sft_val_loss(policy, tok, max_batches=8, data_dir=data_dir)
+    al1 = ML.retrieval_acc(policy, tok, held_pairs) if held_pairs else None
     worst = max(((lm1[k] - lm0[k]) / lm0[k] for k in lm0 if k != "mean" and k in lm1 and lm0[k] > 0), default=0.0)
     hacking = mon.signals(ev0["accuracy"], ev1["accuracy"])
+    s0, s1 = ev0.get("step_correctness"), ev1.get("step_correctness")
+    if s0 is not None and s1 is not None and ev1["accuracy"] > ev0["accuracy"] and s1 < s0 - 0.1:
+        hacking.append("final-answer accuracy rose while step correctness fell")
     accepted = ev1["accuracy"] >= ev0["accuracy"] and worst <= max_regress and not hacking
-    last = {k: v for k, v in mon.hist[-1].items() if k != "lens"} if mon.hist else {}
+    last = {k: v for k, v in mon.hist[-1].items() if k not in ("lens", "outcomes")} if mon.hist else {}
     res = {"status": "accepted" if accepted else "rejected", "algo": algo, "init": str(init_ck),
            "heldout_before": ev0, "heldout_after": ev1, "sft_val_before": lm0, "sft_val_after": lm1,
            "worst_relative_regression": round(worst, 4), "reward_hacking_signals": hacking, "last": last,
-           "config": asdict(cfg), "steps": steps, "domains": domains, "difficulty": difficulty}
+           "config": asdict(cfg), "steps": steps, "domains": domains, "difficulty": difficulty,
+           "curriculum": cur.state() if cur is not None else None, "warmup_steps": warmup_steps,
+           "gradient_conflict": cmon.summary(), "align_retrieval_before": al0, "align_retrieval_after": al1}
     ck = out / ("best.pt" if accepted else "rejected.pt")
     policy.save(ck, {**{k: v for k, v in extra.items() if k != "tokenizer_fp"}, "stage": out_name, "result": res})
     res["saved"] = str(ck)

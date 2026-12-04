@@ -40,7 +40,7 @@ from krishna.router.ahmrr import AHMRRController
 from krishna.router.router import Router
 from krishna.training.data import SYSTEM_PROMPT, TASK_INDEX
 
-STAGE_PREFERENCE = ("hcce", "brain", "memory", "personality", "sft", "pretrain")
+STAGE_PREFERENCE = ("hcce", "brain", "memory", "personality", "autosft", "sft", "pretrain")
 
 
 @dataclass
@@ -62,7 +62,7 @@ class Response:
     cognition: dict = field(default_factory=dict)     # brain checkpoints: measured understanding/plan/routing
 
 
-CHAT_STAGES = ("hcce", "brain", "memory", "personality", "sft")   # stages that produce a chat model
+CHAT_STAGES = ("hcce", "brain", "memory", "personality", "autosft", "sft")   # stages that produce a chat model
 
 
 def _size_of(p: Path) -> str:

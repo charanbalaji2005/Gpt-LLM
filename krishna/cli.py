@@ -66,6 +66,10 @@ def _device(pref: str):
     return pick_device(pref)
 
 
+from krishna.cli_rl import register as _register_rl  # noqa: E402
+_register_rl(train_app, eval_app, log)                    # friendlm train rl / multilingual-pairs, evaluate rl
+
+
 # ====================================================================== doctor
 @app.command()
 def doctor():

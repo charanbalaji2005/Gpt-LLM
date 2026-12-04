@@ -146,3 +146,28 @@ sets: `datasets/eval/cognitive/`, never under raw/). ~542k train / ~21k eval rec
   turns, rebuilding cross_task after prepare (its "word" pool is empty until cog sources are processed).
 Next (user runs): `friendlm dataset prepare` (full run, not --append, so the excluded originals leave processed/),
 then `python scripts/build_cross_task.py` again, then `friendlm dataset prepare --only cog/cross_task --append`.
+
+## 2026-12-04 — Unified RL stage (`friendlm train rl`)
+
+Status table after this change (IMPLEMENTED = code + unit tests on tiny CPU models; NOT yet run on a real
+checkpoint, so no accuracy numbers are claimed):
+
+| Feature | Status | Where |
+|---|---|---|
+| RL with verifiable rewards (GRPO / PPO-clip / REINFORCE, k3 KL, hacking monitor) | existed | krishna/kcin/rl.py |
+| Curriculum scheduler (promote/demote per domain, learning-progress sampling) | implemented | krishna/training/curriculum.py |
+| Process supervision (program-verified, grounded step rewards; chains `a = b = c` checked link by link; padding earns nothing) | implemented | krishna/training/process_reward.py |
+| Gradient-conflict mitigation (PCGrad, CAGrad, conflict monitor) between RL, language anchor and alignment | implemented | krishna/training/grad_conflict.py |
+| Language anchor during RL (NLL on real SFT chats) | implemented | kcin/rl.py ChatSampler |
+| Multilingual alignment (symmetric InfoNCE, retrieval eval) | partial: script alignment only (Devanagari <-> romanised Hindi, built from data on disk); Hindi<->English meaning needs a translation corpus that is not downloaded | krishna/training/multilingual.py |
+| RAG relevance (0.70 on unrelated passages) | fixed: IDF-weighted coverage, salience, single-term cap, no hit bonus | krishna/rag/index.py |
+| Natural communication | needs the re-prepared data + SFT + conversation gate; RL does not fix it | - |
+
+Commands (after a validated SFT; the init checkpoint is never written, output goes to `<size>_rl/`):
+```
+friendlm train multilingual-pairs                 # optional, builds datasets/multilingual/parallel.jsonl
+friendlm train rl --size knb-tiny --steps 300     # curriculum + process 0.3 + warm-up 100 + anchor 0.5 + pcgrad
+friendlm evaluate rl --size knb-tiny              # held-out verified accuracy + step correctness, sft vs rl
+```
+Acceptance: held-out accuracy (levels 1-3, unseen seeds, greedy) must not fall, per-task SFT loss may rise at most
+3%, and no reward-hacking signal (including "answers right but steps wrong") may fire; otherwise `rejected.pt`.

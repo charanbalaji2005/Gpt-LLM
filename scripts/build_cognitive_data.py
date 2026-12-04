@@ -495,6 +495,93 @@ def samsum(rng, cap):
     return gen("train"), gen("test")
 
 
+# --------------------------------------------------------------------------- local copies the generic adapter missed
+def _held_out(key: str, frac: float) -> bool:
+    """Deterministic split by id: the same record is always on the same side."""
+    return int(hashlib.blake2b(key.encode(), digest_size=4).hexdigest(), 16) / 2 ** 32 < frac
+
+
+# Other assistants' self-descriptions ("I am Vicuna, trained by LMSYS") contradict FriendLM's identity.
+_FOREIGN_ID = re.compile(r"(?i)\b(chat ?gpt|openai|gpt-?[34]|vicuna|lmsys|koala|alpaca|llama|claude|anthropic|bard|"
+                         r"palm|chatglm|tsinghua|dolly|databricks|stablelm|stability ai|oasst|open ?assistant|"
+                         r"fastchat|mosaicml|rwkv|large model systems)\b")
+
+
+def chatbot_arena(rng, cap):
+    """The human-preferred side of each Chatbot Arena battle (ties / both-bad skipped). The file is JSONL despite
+    its .json name, which is why the generic adapter produced 0 records."""
+    p = RAW / "friendly" / "lmsysorg__chatbot-arena-conversations" / "chatbot_arena_conversations.json"
+
+    def gen(want_eval):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                ex = json.loads(line)
+                if ex.get("language") != "English" or ex.get("winner") not in ("model_a", "model_b"):
+                    continue
+                if (ex.get("openai_moderation") or {}).get("flagged"):
+                    continue
+                if _held_out(ex["question_id"], 0.03) != want_eval:
+                    continue
+                conv = ex["conversation_a" if ex["winner"] == "model_a" else "conversation_b"]
+                msgs = [{"role": m["role"], "content": (m.get("content") or "").strip()} for m in conv]
+                if sum(len(m["content"]) for m in msgs) > 2400:       # beyond the 512-token window
+                    continue
+                if any(m["role"] == "assistant" and _FOREIGN_ID.search(m["content"]) for m in msgs):
+                    continue
+                yield {"messages": msgs}
+    return gen(False), gen(True)
+
+
+def _detok(s: str) -> str:
+    """MathQA text is lower-cased and space-tokenised ("rs . 36 , what ' s"): undo the spacing."""
+    s = re.sub(r"\s+([.,?!%:;)])", r"\1", s.strip().strip('"'))
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+'\s*(s|t|re|ve|ll|d|m)\b", r"'\1", s)
+    s = re.sub(r"(\d)\s*\.\s+(\d)", r"\1.\2", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s[:1].upper() + s[1:]
+
+
+def mathqa(rng, cap):
+    d = RAW / "math" / "thedevastator__dataset-for-solving-math-word-problems"
+
+    def gen(fname):
+        for r in _csv(d / fname):
+            prob, rat, opts, cor = r.get("Problem", ""), r.get("Rationale", ""), r.get("options", ""), r.get("correct", "")
+            # mangled symbols: U+FFFD, or mojibake (UTF-8 read as cp1252: "â€™", "ã—"); × − √ ⇒ are kept
+            if re.search("[�âã€]", prob + rat + opts) or not (prob and rat and cor):
+                continue
+            found = dict(re.findall(r"([a-e])\s*\)\s*(.*?)(?=\s*,\s*[a-e]\s*\)|$)", opts.strip().strip("'[]")))
+            if cor not in found or len(found) < 4:
+                continue
+            rat = re.sub(r"(?i)^\s*\"?\s*explanation\s*:\s*", "", rat)
+            options = "\n".join(f"{k}) {_detok(v)}" for k, v in sorted(found.items()))
+            yield chat(U(f"{_detok(prob)}\n{options}"), A(f"{_detok(rat)}\nAnswer: {cor}) {_detok(found[cor])}"))
+    return gen("train.csv"), gen("test.csv")
+
+
+def leetcode_topics(rng, cap):
+    """Problem statement -> its LeetCode topic tags and difficulty (real labels; there are no solutions in this
+    copy, so no code is generated for it)."""
+    p = RAW / "dsa" / "jaydeepagravat94583__leetcode" / "leetcode.csv"
+    qs = ["Which data structures or techniques does this problem need, and how hard is it?",
+          "What topics does this coding problem involve? How difficult is it?",
+          "Classify this problem by topic and difficulty."]
+
+    def gen(want_eval):
+        for r in _csv(p):
+            desc = (r.get("problem_description") or "").replace("\xa0", " ").strip()
+            tags = [t.strip(" '\"") for t in (r.get("topic_tags") or "").split(",") if t.strip(" '\"")]
+            if len(desc) < 40 or not tags or r.get("difficulty") not in ("Easy", "Medium", "Hard"):
+                continue
+            if _held_out(r.get("id", desc), 0.05) != want_eval:
+                continue
+            title = re.sub(r"^\d+\.\s*", "", r.get("title", "")).strip()
+            yield chat(U(f"{title}: {desc}\n\n{pick(rng, qs)}"),
+                       A(f"Topics: {', '.join(tags)}. Difficulty: {r['difficulty']}."))
+    return gen(False), gen(True)
+
+
 # --------------------------------------------------------------------------- registry
 # name: (category, builder, train cap, eval cap, provenance, license, notes)
 SOURCES = {
@@ -537,6 +624,13 @@ SOURCES = {
                       "articles 400-1800 chars (512-token context)"),
     "samsum": ("information", samsum, 15_000, 819, "HF knkarthick/samsum",
                "CC BY-NC-ND 4.0 (non-commercial, no-derivatives: research only)", ""),
+    "chatbot_arena": ("friendly", chatbot_arena, 15_000, 500, "local Kaggle lmsysorg/chatbot-arena-conversations",
+                      "CC BY 4.0 (conversations) / per-model terms for outputs",
+                      "was 0 records (JSONL named .json); human-preferred reply, English, no foreign identities"),
+    "mathqa": ("math", mathqa, 15_000, 1000, "local Kaggle thedevastator/dataset-for-solving-math-word-problems",
+               "Apache-2.0 (MathQA)", "was 0 records; rationale + option, detokenised, mangled-symbol rows dropped"),
+    "leetcode_topics": ("dsa", leetcode_topics, 3_000, 100, "local Kaggle jaydeepagravat94583/leetcode",
+                        "scraped problem statements (see dataset page)", "was 0 records; topic + difficulty labels"),
 }
 
 

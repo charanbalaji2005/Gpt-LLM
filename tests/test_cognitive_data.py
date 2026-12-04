@@ -88,3 +88,20 @@ def test_correction_recomputes_with_same_numbers():
 def test_greeting_regex():
     assert xt.GREETING_RE.match("hi how are you today") and xt.GREETING_RE.match("Hello!")
     assert not xt.GREETING_RE.match("highway robbery?")
+
+
+def test_mathqa_detokenise():
+    assert cog._detok("the banker ' s gain is rs . 36 , what ' s ( x ) ?") == "The banker's gain is rs. 36, what's (x)?"
+    assert cog._detok("rate = 12 . 5 %") == "Rate = 12.5%"
+
+
+def test_held_out_split_is_deterministic():
+    keys = [f"id{i}" for i in range(4000)]
+    a = [cog._held_out(k, 0.05) for k in keys]
+    assert a == [cog._held_out(k, 0.05) for k in keys] and 0.03 < sum(a) / len(a) < 0.07
+
+
+def test_foreign_assistant_identity_filtered():
+    assert cog._FOREIGN_ID.search("I am Vicuna, a language model trained by LMSYS.")
+    assert cog._FOREIGN_ID.search("As ChatGPT, I can't browse.")
+    assert not cog._FOREIGN_ID.search("Here are three small mATX cases you could consider.")

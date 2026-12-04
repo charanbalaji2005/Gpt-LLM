@@ -50,6 +50,9 @@ _REPLACED_BY_COG = {
     "hf/prontoqa": "cog/prontoqa (same corpus)",
     "hf/codesearchnet_python": "cog/codesearchnet_python (same corpus)",
     "hf/conceptnet_en": "cog/conceptnet (same corpus)",
+    "lmsysorg/chatbot-arena-conversations": "cog/chatbot_arena (0 records: JSONL named .json)",
+    "thedevastator/dataset-for-solving-math-word-problems": "cog/mathqa (0 records: MathQA columns not recognised)",
+    "jaydeepagravat94583/leetcode": "cog/leetcode_topics (0 records: no solution column)",
 }
 
 

@@ -431,15 +431,17 @@
       "train_records": 30000,
       "eval_records": 1000,
       "eval_file": "datasets\\eval\\cognitive\\cross_task.jsonl",
-      "assistant_chars": 9032517,
-      "est_assistant_tokens": 2376978,
+      "assistant_chars": 9181741,
+      "est_assistant_tokens": 2416247,
       "train_pool_sizes": {
         "casual": 20425,
-        "emotional": 7665,
+        "emotional": 7662,
         "code": 40000,
-        "facts": 32540,
+        "facts": 32536,
         "reasoning": 29777,
-        "word": 0
+        "word": 0,
+        "semantic": 0,
+        "block": 18312
       },
       "eval_pool_sizes": {
         "casual": 211,
@@ -447,25 +449,94 @@
         "code": 1541,
         "facts": 324,
         "reasoning": 273,
-        "word": 0
+        "word": 0,
+        "semantic": 0,
+        "block": 192
       },
       "turn_usage": {
-        "casual": 14165,
-        "math": 14716,
-        "facts": 14259,
-        "emotional": 14196,
-        "math_followup": 4188,
-        "recall": 3515,
-        "code": 14349,
-        "reasoning": 14052
+        "facts": 11683,
+        "casual": 11651,
+        "emotional": 11830,
+        "math": 12138,
+        "reasoning": 11647,
+        "block": 15019,
+        "recall": 3510,
+        "code": 11573,
+        "correction": 1566,
+        "math_followup": 3131
       },
       "adjacent_turns": {
-        "switch": 83654,
-        "same": 745
+        "switch": 84257,
+        "same": 16668
       },
-      "rejected_too_long": 11,
-      "seconds": 17
+      "rejected_too_long": 17,
+      "eval_dropped_for_training_reuse": 472,
+      "seconds": 77
+    },
+    "chatbot_arena": {
+      "name": "chatbot_arena",
+      "status": "ok",
+      "category": "friendly",
+      "dir": "datasets\\raw\\friendly\\cog__chatbot_arena",
+      "provenance": "local Kaggle lmsysorg/chatbot-arena-conversations",
+      "license": "CC BY 4.0 (conversations) / per-model terms for outputs",
+      "notes": "was 0 records (JSONL named .json); human-preferred reply, English, no foreign identities",
+      "train_records": 15000,
+      "eval_records": 500,
+      "eval_file": "datasets\\eval\\cognitive\\chatbot_arena.jsonl",
+      "assistant_chars": 13064281,
+      "est_assistant_tokens": 3437968,
+      "filter": {
+        "seen": 16612,
+        "reject_eval_overlap": 384,
+        "reject_placeholder": 87,
+        "dup_exact": 88,
+        "dup_near_prepare_would_drop": 1052,
+        "reject_empty_turn": 1
+      },
+      "seconds": 28
+    },
+    "mathqa": {
+      "name": "mathqa",
+      "status": "ok",
+      "category": "math",
+      "dir": "datasets\\raw\\math\\cog__mathqa",
+      "provenance": "local Kaggle thedevastator/dataset-for-solving-math-word-problems",
+      "license": "Apache-2.0 (MathQA)",
+      "notes": "was 0 records; rationale + option, detokenised, mangled-symbol rows dropped",
+      "train_records": 15000,
+      "eval_records": 1000,
+      "eval_file": "datasets\\eval\\cognitive\\mathqa.jsonl",
+      "assistant_chars": 3031131,
+      "est_assistant_tokens": 797666,
+      "filter": {
+        "seen": 21274,
+        "dup_near_prepare_would_drop": 6215,
+        "dup_exact": 55,
+        "reject_eval_overlap": 4
+      },
+      "seconds": 26
+    },
+    "leetcode_topics": {
+      "name": "leetcode_topics",
+      "status": "ok",
+      "category": "dsa",
+      "dir": "datasets\\raw\\dsa\\cog__leetcode_topics",
+      "provenance": "local Kaggle jaydeepagravat94583/leetcode",
+      "license": "scraped problem statements (see dataset page)",
+      "notes": "was 0 records; topic + difficulty labels",
+      "train_records": 1755,
+      "eval_records": 100,
+      "eval_file": "datasets\\eval\\cognitive\\leetcode_topics.jsonl",
+      "assistant_chars": 105298,
+      "est_assistant_tokens": 27710,
+      "filter": {
+        "seen": 2051,
+        "dup_near_prepare_would_drop": 294,
+        "reject_placeholder": 2
+      },
+      "seconds": 5
     }
   },
-  "updated": "2026-12-04 00:54:11"
+  "updated": "2026-12-04 11:02:51"
 }

@@ -178,7 +178,7 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
             if only and source not in only:
                 continue
             if "exclude" in SOURCE_POLICY.get(source, {}):
-                log(f"  {category:12s} {source}  [excluded: {SOURCE_POLICY[source]['exclude']}]")
+                log(f"  {category:12s} {source}  (excluded: {SOURCE_POLICY[source]['exclude']})")   # [..] is rich markup
                 continue
             for f in iter_dataset_files(ds_dir):
                 eval_file = is_eval_only(source) and "test" in f.name.lower()
@@ -190,8 +190,8 @@ def prepare(max_records_per_file: int | None = None, log=print, only: list[str] 
                         continue
                     cap = SOURCE_POLICY.get(source, {}).get("max_records")
                     if cap is not None and stats["per_source"][source] >= cap:
-                        stats["dropped"]["source_cap"] += 1
-                        continue
+                        stats["dropped"]["source_cap"] += 1   # cap reached: stop reading this file (smol-smoltalk
+                        break                                 # is 460k rows; reading past a 25k cap cost hours)
                     rec = _clean_record(rec)
                     if rec is None:
                         stats["dropped"]["quality"] += 1

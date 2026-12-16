@@ -1,0 +1,377 @@
+{
+  "seq_len": 384,
+  "sampled_per_file": 300,
+  "files": {
+    "test/chat_code": {
+      "records": 3778,
+      "sha256": "62b242affc41374f5ffba2d6e267c4a0518b493b7b34c4c28815812e88547dda",
+      "bytes": 4948636,
+      "measured": 300,
+      "target_tokens_measured": 50482,
+      "est_target_tokens_total": 635736,
+      "mean_target_tokens": 168.3,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.33,
+      "reply_partly_cut_rate": 0.33,
+      "top_sources": {
+        "elindbergs/python-train": 285,
+        "elindbergs/python-test": 14,
+        "osie/templates": 1
+      }
+    },
+    "test/chat_friendly": {
+      "records": 892,
+      "sha256": "a26867942cf0224d455cf93a63fcb25c6787bde7f54544bc2c3162b1d842639c",
+      "bytes": 2688327,
+      "measured": 300,
+      "target_tokens_measured": 46116,
+      "est_target_tokens_total": 137118,
+      "mean_target_tokens": 153.7,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.4933,
+      "reply_partly_cut_rate": 0.4933,
+      "top_sources": {
+        "hf/ultrachat": 120,
+        "thedevastator/dailydialog-multi-turn-dialog-with-intention-and": 41,
+        "Cornell-University/movie-dialog-corpus": 39,
+        "hf/oasst": 34,
+        "atharvjairath/personachat": 29,
+        "marvelsamuel/empathetic-dialogues": 16,
+        "mohammad1994/personachat": 11,
+        "atharvjairath/empathetic-dialogues-facebook-ai": 9
+      }
+    },
+    "test/chat_information": {
+      "records": 1635,
+      "sha256": "9bd02c1c836f0d69fb43d94f9c38aec0ea2dcb3330f826853798c546b99ef82f",
+      "bytes": 2780351,
+      "measured": 300,
+      "target_tokens_measured": 26829,
+      "est_target_tokens_total": 146218,
+      "mean_target_tokens": 89.4,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.3967,
+      "reply_partly_cut_rate": 0.1467,
+      "top_sources": {
+        "hf/flan_slimorca": 122,
+        "thedevastator/alpaca-instructions-word-level-classification": 85,
+        "jeromeblanchet/hotpotqa-question-answering-dataset": 29,
+        "stanfordu/stanford-question-answering-dataset": 29,
+        "databricks/databricks-dolly-15k": 18,
+        "vissarionmoutafis/triviaqatosquad": 16,
+        "yousefsaeedian/databricksdatabricks-dolly-15k": 1
+      }
+    },
+    "test/chat_math": {
+      "records": 361,
+      "sha256": "f7de8143df2ecfbb767ec744a0048efb11a8eed4bc81fe73e6d34acb650535aa",
+      "bytes": 203445,
+      "measured": 300,
+      "target_tokens_measured": 21112,
+      "est_target_tokens_total": 25404,
+      "mean_target_tokens": 70.4,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.0767,
+      "reply_partly_cut_rate": 0.0767,
+      "top_sources": {
+        "alejopaullier/aimo-external-dataset": 139,
+        "ppt1524/svamp-data": 67,
+        "pedromoya/math-evaluator-for-llms-harness": 49,
+        "dschettler8845/academia-sinica-diverse-mwp-dataset-nlu-asdiv": 19,
+        "hf/gsm8k": 17,
+        "dschettler8845/svamp-mwp-test-dataset": 9
+      }
+    },
+    "test/chat_reasoning": {
+      "records": 340,
+      "sha256": "773c6082af731028f161a0681591798ff34b037901051d83573bbd364a3b0fad",
+      "bytes": 123063,
+      "measured": 300,
+      "target_tokens_measured": 4815,
+      "est_target_tokens_total": 5457,
+      "mean_target_tokens": 16.1,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.0,
+      "reply_partly_cut_rate": 0.0,
+      "top_sources": {
+        "jeromeblanchet/commonsenseqa-nlp-dataset": 165,
+        "konradb/chatbot-dataset-openbookqa": 82,
+        "alexandraneagu101/strategyqa-dataset": 53
+      }
+    },
+    "test/pretrain": {
+      "records": 8643,
+      "sha256": "fb0f74c83ebe92e31922d12100e66a4525b590511a83abc9acf9b7210c7fcb87",
+      "bytes": 23407346
+    },
+    "train/chat_code": {
+      "records": 360095,
+      "sha256": "b7a05b42a802d2c281b62ce33319e6894bfeaee4c724b8cc863f0b733ad8fbbc",
+      "bytes": 464786588,
+      "measured": 300,
+      "target_tokens_measured": 52235,
+      "est_target_tokens_total": 62698541,
+      "mean_target_tokens": 174.1,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.37,
+      "reply_partly_cut_rate": 0.37,
+      "top_sources": {
+        "elindbergs/python-train": 284,
+        "elindbergs/python-test": 16
+      }
+    },
+    "train/chat_friendly": {
+      "records": 87935,
+      "sha256": "e7dc184650fd8c6673c3655143b13aeb4c88f0de5aabca30e19d028e06248301",
+      "bytes": 262850414,
+      "measured": 300,
+      "target_tokens_measured": 45319,
+      "est_target_tokens_total": 13283754,
+      "mean_target_tokens": 151.1,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.44,
+      "reply_partly_cut_rate": 0.4367,
+      "top_sources": {
+        "hf/ultrachat": 104,
+        "hf/oasst": 44,
+        "Cornell-University/movie-dialog-corpus": 40,
+        "thedevastator/dailydialog-multi-turn-dialog-with-intention-and": 39,
+        "atharvjairath/personachat": 31,
+        "marvelsamuel/empathetic-dialogues": 20,
+        "atharvjairath/empathetic-dialogues-facebook-ai": 12,
+        "mohammad1994/personachat": 8
+      }
+    },
+    "train/chat_information": {
+      "records": 147238,
+      "sha256": "cc2fca82c46aaafaf7e15f9d57c368b3bc4faccf70a553b7b07a0c22457438d9",
+      "bytes": 243389048,
+      "measured": 300,
+      "target_tokens_measured": 25984,
+      "est_target_tokens_total": 12752773,
+      "mean_target_tokens": 86.6,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.3333,
+      "reply_partly_cut_rate": 0.1367,
+      "top_sources": {
+        "hf/flan_slimorca": 114,
+        "thedevastator/alpaca-instructions-word-level-classification": 99,
+        "stanfordu/stanford-question-answering-dataset": 27,
+        "databricks/databricks-dolly-15k": 26,
+        "jeromeblanchet/hotpotqa-question-answering-dataset": 21,
+        "vissarionmoutafis/triviaqatosquad": 12,
+        "yousefsaeedian/databricksdatabricks-dolly-15k": 1
+      }
+    },
+    "train/chat_math": {
+      "records": 37148,
+      "sha256": "2a8650e28d3730d7fa257cdd46a0c25209c87f31999c84b791e136b73592b0f9",
+      "bytes": 21578135,
+      "measured": 300,
+      "target_tokens_measured": 24355,
+      "est_target_tokens_total": 3015798,
+      "mean_target_tokens": 81.2,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.1033,
+      "reply_partly_cut_rate": 0.0967,
+      "top_sources": {
+        "alejopaullier/aimo-external-dataset": 158,
+        "ppt1524/svamp-data": 52,
+        "pedromoya/math-evaluator-for-llms-harness": 51,
+        "dschettler8845/academia-sinica-diverse-mwp-dataset-nlu-asdiv": 17,
+        "hf/gsm8k": 13,
+        "dschettler8845/svamp-mwp-test-dataset": 9
+      }
+    },
+    "train/chat_reasoning": {
+      "records": 35583,
+      "sha256": "bdd0bc5a70078bf1d7a3687b780c42a154418c9bb51b81d4270d8d0562dce769",
+      "bytes": 12842404,
+      "measured": 300,
+      "target_tokens_measured": 4123,
+      "est_target_tokens_total": 489029,
+      "mean_target_tokens": 13.7,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.0,
+      "reply_partly_cut_rate": 0.0,
+      "top_sources": {
+        "jeromeblanchet/commonsenseqa-nlp-dataset": 183,
+        "konradb/chatbot-dataset-openbookqa": 70,
+        "alexandraneagu101/strategyqa-dataset": 47
+      }
+    },
+    "train/pretrain": {
+      "records": 733148,
+      "sha256": "7eadfc54acffced601685bb4b55bc506c259bd3deaabceb6dbe1a7450d3b6f8b",
+      "bytes": 1828613005
+    },
+    "val/chat_code": {
+      "records": 3703,
+      "sha256": "b040c714dc0649d60b3cc9ff78280202d62c278048ede4d644aa1fc0164cafc6",
+      "bytes": 4969293,
+      "measured": 300,
+      "target_tokens_measured": 52988,
+      "est_target_tokens_total": 654048,
+      "mean_target_tokens": 176.6,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.3567,
+      "reply_partly_cut_rate": 0.3533,
+      "top_sources": {
+        "elindbergs/python-train": 285,
+        "elindbergs/python-test": 15
+      }
+    },
+    "val/chat_friendly": {
+      "records": 887,
+      "sha256": "21073388190f65df94b7d86695b4c5da98c2e7f13ca56245d08c9259f0fc77b2",
+      "bytes": 2827527,
+      "measured": 300,
+      "target_tokens_measured": 46380,
+      "est_target_tokens_total": 137130,
+      "mean_target_tokens": 154.6,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.4867,
+      "reply_partly_cut_rate": 0.4867,
+      "top_sources": {
+        "hf/ultrachat": 124,
+        "Cornell-University/movie-dialog-corpus": 45,
+        "thedevastator/dailydialog-multi-turn-dialog-with-intention-and": 38,
+        "hf/oasst": 32,
+        "atharvjairath/personachat": 27,
+        "atharvjairath/empathetic-dialogues-facebook-ai": 12,
+        "marvelsamuel/empathetic-dialogues": 11,
+        "mohammad1994/personachat": 10
+      }
+    },
+    "val/chat_information": {
+      "records": 1597,
+      "sha256": "aa18100a3bfebb70d26819e4852a2034642a41f397a475f82ed3c6c1a183b9f8",
+      "bytes": 2695146,
+      "measured": 300,
+      "target_tokens_measured": 28704,
+      "est_target_tokens_total": 152800,
+      "mean_target_tokens": 95.7,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.3867,
+      "reply_partly_cut_rate": 0.1667,
+      "top_sources": {
+        "hf/flan_slimorca": 111,
+        "thedevastator/alpaca-instructions-word-level-classification": 92,
+        "stanfordu/stanford-question-answering-dataset": 27,
+        "jeromeblanchet/hotpotqa-question-answering-dataset": 26,
+        "vissarionmoutafis/triviaqatosquad": 22,
+        "databricks/databricks-dolly-15k": 22
+      }
+    },
+    "val/chat_math": {
+      "records": 372,
+      "sha256": "ccb7ffb88ef6acaae7c238f24f1c22878ebfe3cfe09682abc3dc694ffe5b3548",
+      "bytes": 213300,
+      "measured": 300,
+      "target_tokens_measured": 22678,
+      "est_target_tokens_total": 28120,
+      "mean_target_tokens": 75.6,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.08,
+      "reply_partly_cut_rate": 0.0767,
+      "top_sources": {
+        "alejopaullier/aimo-external-dataset": 151,
+        "pedromoya/math-evaluator-for-llms-harness": 56,
+        "ppt1524/svamp-data": 56,
+        "dschettler8845/academia-sinica-diverse-mwp-dataset-nlu-asdiv": 13,
+        "dschettler8845/svamp-mwp-test-dataset": 13,
+        "hf/gsm8k": 11
+      }
+    },
+    "val/chat_reasoning": {
+      "records": 377,
+      "sha256": "3ee21cc38cd94b0e7cbd77ca194752656e3a0096bf3a27f6928920cf7873f6ae",
+      "bytes": 137258,
+      "measured": 300,
+      "target_tokens_measured": 4581,
+      "est_target_tokens_total": 5756,
+      "mean_target_tokens": 15.3,
+      "zero_target_rate": 0.0,
+      "over_window_rate": 0.0,
+      "reply_partly_cut_rate": 0.0,
+      "top_sources": {
+        "jeromeblanchet/commonsenseqa-nlp-dataset": 185,
+        "konradb/chatbot-dataset-openbookqa": 80,
+        "alexandraneagu101/strategyqa-dataset": 35
+      }
+    },
+    "val/pretrain": {
+      "records": 8703,
+      "sha256": "249e2a3718522b8a32b31cb331c2ceb5a0364b0dfb76e0cbcb59d6a9e6883354",
+      "bytes": 23218845
+    }
+  },
+  "groups": {
+    "code": {
+      "records_all_splits": 367575,
+      "target_tokens_all_splits": 63988326,
+      "natural_token_share": 0.6795,
+      "sampler_target": 0.15
+    },
+    "conversation": {
+      "records_all_splits": 80191,
+      "target_tokens_all_splits": 13270170,
+      "natural_token_share": 0.1409,
+      "sampler_target": 0.25
+    },
+    "emotional": {
+      "records_all_splits": 9522,
+      "target_tokens_all_splits": 287832,
+      "natural_token_share": 0.0031,
+      "sampler_target": 0.1
+    },
+    "information": {
+      "records_all_splits": 150470,
+      "target_tokens_all_splits": 13051792,
+      "natural_token_share": 0.1386,
+      "sampler_target": 0.15
+    },
+    "math": {
+      "records_all_splits": 37880,
+      "target_tokens_all_splits": 3069323,
+      "natural_token_share": 0.0326,
+      "sampler_target": 0.15
+    },
+    "reasoning": {
+      "records_all_splits": 36300,
+      "target_tokens_all_splits": 500242,
+      "natural_token_share": 0.0053,
+      "sampler_target": 0.2
+    }
+  },
+  "tokenizer_fingerprint": "a9652277165bc172",
+  "system_prompt_tokens": 47,
+  "prepare_dropped": {
+    "duplicate": 668132,
+    "quality": 18898,
+    "source_cap": 102362,
+    "contaminated": 145530
+  },
+  "prepare_records": {
+    "train/chat_code": 367956,
+    "val/chat_code": 3703,
+    "test/chat_code": 3778,
+    "train/pretrain": 853140,
+    "test/pretrain": 8643,
+    "val/pretrain": 8703,
+    "train/chat_information": 161935,
+    "val/chat_information": 1597,
+    "test/chat_information": 1635,
+    "train/chat_friendly": 90088,
+    "val/chat_friendly": 887,
+    "test/chat_friendly": 892,
+    "train/chat_math": 37656,
+    "test/chat_math": 361,
+    "val/chat_math": 372,
+    "train/chat_reasoning": 35902,
+    "val/chat_reasoning": 377,
+    "test/chat_reasoning": 340
+  },
+  "fingerprint": "024532d1531c96ad",
+  "seconds": 64
+}

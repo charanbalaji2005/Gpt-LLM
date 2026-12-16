@@ -72,6 +72,10 @@ friendlm rag index                           # also indexes your own files in ./
 friendlm chat
 ```
 
+Chat and `friendlm ask "your question"` use the local checkpoint and tokenizer by default.
+Local knowledge and math tools are available offline. Pass `--online` to enable web tools.
+Docker-based code verification in offline mode requires an image already present on the machine.
+
 Interrupt training any time with Ctrl+C: a checkpoint is saved, continue with `--resume`.
 Start with `--size nano` or `tiny` to measure tokens/sec before committing to `base`.
 

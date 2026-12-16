@@ -120,7 +120,7 @@ def find_checkpoint(size: str | None = None, warn=None) -> Path | None:
 
 class KrishnaEngine:
     def __init__(self, checkpoint: Path | None = None, device: str = "auto", router_mode: str = "hybrid",
-                 online: bool = True, allow_unsafe_code: bool = False, user: str = "default",
+                 online: bool = False, allow_unsafe_code: bool = False, user: str = "default",
                  session: str | None = None, gen: GenConfig | None = None, n_code_candidates: int = 3,
                  max_regenerations: int = 2, grounding: bool = True):
         self.device = torch.device("cuda" if device == "auto" and torch.cuda.is_available() else
@@ -158,6 +158,9 @@ class KrishnaEngine:
         self.memory = EpisodicMemory(user)
         self.session = session or uuid.uuid4().hex[:8]
         self.history: list[dict] = []
+        self.history_turns = 3          # user+assistant pairs placed in the prompt
+        self.forced_memory: str | None = None   # evaluation only: fixed <MEMORY> text instead of retrieval
+        self.memory_enabled = True      # False: never read/write long-term memory (evaluations)
         from krishna.brain.hcce import CognitiveState
         self.cog_state = CognitiveState()              # HCCE 2: carried across turns (brain checkpoints)
         self._last_turn = None
@@ -185,7 +188,7 @@ class KrishnaEngine:
     def sandbox(self):
         if self._sandbox is None:
             from krishna.tools.code_sandbox import Sandbox
-            self._sandbox = Sandbox(allow_unsafe=self.allow_unsafe_code)
+            self._sandbox = Sandbox(allow_unsafe=self.allow_unsafe_code, offline=not self.online)
         return self._sandbox
 
     def _rag(self, query: str, k: int = 4):
@@ -212,13 +215,13 @@ class KrishnaEngine:
     # ------------------------------------------------------------ main entry
     def respond(self, query: str, on_token=None, force: tuple[str, ...] | None = None) -> Response:
         t0 = time.perf_counter()
-        stored = self.memory.extract_and_store(query)
+        stored = self.memory.extract_and_store(query) if self.memory_enabled else []
         probs, flags = self.router.route(query)
         task = max(probs, key=probs.get)
 
         # cheap probes so the controller can judge usefulness BEFORE paying for tools
         tm = time.perf_counter()
-        mems = self.memory.retrieve(query)
+        mems = self.memory.retrieve(query) if self.memory_enabled else []
         self.ctrl.observe_latency("memory", (time.perf_counter() - tm) * 1000)
         mem_rel = max((m.score for m in mems), default=0.0)
         hits, rconf = [], 0.0
@@ -299,6 +302,8 @@ class KrishnaEngine:
         if "memory" in d.components and mems:
             resp.memories_used = [m.text for m in mems]
         memory_txt = "; ".join(resp.memories_used) or None
+        if self.forced_memory is not None:
+            memory_txt = self.forced_memory or None
         if flags.get("identity"):
             memory_txt = "; ".join(x for x in (self.identity.facts(), memory_txt) if x)
 
@@ -393,7 +398,8 @@ class KrishnaEngine:
         return "Here is our recent conversation (exact stored messages):\n" + "\n".join(lines)
 
     def _prompt(self, query, task, context, memory):
-        msgs = self.history[-6:] + [{"role": "user", "content": query}]
+        hist = self.history[-2 * self.history_turns:] if self.history_turns > 0 else []
+        msgs = hist + [{"role": "user", "content": query}]
         return self.tok.encode_chat(msgs, task=task, context=context, system=SYSTEM_PROMPT, memory=memory,
                                     add_generation_prompt=True)[0]
 

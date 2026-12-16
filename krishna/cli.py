@@ -632,7 +632,7 @@ def _render(resp, show_debug: bool):
 
 
 @app.command()
-def chat(offline: bool = typer.Option(False, help="disable web search"), router: str = "hybrid",
+def chat(offline: bool = typer.Option(True, "--offline/--online", help="Run locally or enable web tools."), router: str = "hybrid",
          checkpoint: Optional[Path] = None, temperature: float = 0.8, max_tokens: int = 160,
          debug: bool = typer.Option(False, help="show routing decisions"), session: Optional[str] = None,
          unsafe_local: bool = typer.Option(False, help="allow code runs without a real sandbox")):
@@ -702,7 +702,8 @@ def chat(offline: bool = typer.Option(False, help="disable web search"), router:
 
 
 @app.command()
-def ask(query: str, offline: bool = False, debug: bool = True, json_out: bool = False):
+def ask(query: str, offline: bool = typer.Option(True, "--offline/--online", help="Run locally or enable web tools."),
+        debug: bool = True, json_out: bool = False):
     """Single question (scriptable). Prints the reply, tool results and routing."""
     from krishna.engine import KrishnaEngine
     eng = KrishnaEngine(online=not offline)
@@ -1265,7 +1266,8 @@ def _cognition_panel(c: dict) -> Panel:
 
 
 @brain_app.command("chat")
-def brain_chat(checkpoint: Optional[Path] = None, size: str = "nano", offline: bool = True, temperature: float = 0.8,
+def brain_chat(checkpoint: Optional[Path] = None, size: str = "nano",
+               offline: bool = typer.Option(True, "--offline/--online", help="Run locally or enable web tools."), temperature: float = 0.8,
                max_tokens: int = 160):
     """Chat through the full brain runtime, showing the measured cognition panel after every reply."""
     from rich.markup import escape

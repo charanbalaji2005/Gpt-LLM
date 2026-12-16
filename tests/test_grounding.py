@@ -160,7 +160,8 @@ def test_code_request_without_code_is_not_accepted():
 def test_code_generated_without_sandbox(monkeypatch):
     from krishna.tools import code_sandbox
     monkeypatch.setattr(code_sandbox, "pick_backend",
-                        lambda allow_unsafe=False: (_ for _ in ()).throw(RuntimeError("No sandbox available.")))
+                        lambda allow_unsafe=False, offline=False: (_ for _ in ()).throw(
+                            RuntimeError("No sandbox available.")))
     reply = "```python\na = int(input())\nb = int(input())\nprint(a + b)\n```"
     eng = ScriptedEngine.make([reply])
     r = eng.respond("Write a Python program to add two numbers")

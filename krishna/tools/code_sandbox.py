@@ -74,7 +74,7 @@ def _unshare_works() -> bool:
         return False
 
 
-def pick_backend(allow_unsafe: bool = False) -> str:
+def pick_backend(allow_unsafe: bool = False, offline: bool = False) -> str:
     if shutil.which("docker"):
         try:
             if subprocess.run(["docker", "info"], capture_output=True, timeout=8).returncode == 0:
@@ -83,7 +83,7 @@ def pick_backend(allow_unsafe: bool = False) -> str:
             pass
     if _unshare_works():
         return "unshare"
-    if os.name == "posix":
+    if os.name == "posix" and not offline:
         return "rlimit"
     if allow_unsafe:
         return "basic"
@@ -92,15 +92,18 @@ def pick_backend(allow_unsafe: bool = False) -> str:
 
 
 class Sandbox:
-    def __init__(self, backend: str | None = None, cpu_s: int = 5, mem_mb: int = 256, allow_unsafe: bool = False):
-        self.backend = backend or pick_backend(allow_unsafe)
+    def __init__(self, backend: str | None = None, cpu_s: int = 5, mem_mb: int = 256,
+                 allow_unsafe: bool = False, offline: bool = False):
+        self.backend = backend or pick_backend(allow_unsafe, offline)
+        self.offline = offline
         self.cpu_s, self.mem_mb = cpu_s, mem_mb
 
     def _cmd(self, argv: list[str], workdir: Path, lang: str) -> list[str]:
         if self.backend == "docker":
             spec = LANGS[lang]
             inner = spec.get("docker_run", argv) if argv == spec["run"] else argv
-            return ["docker", "run", "--rm", "-i", "--network", "none", f"--memory={self.mem_mb}m", "--cpus=1",
+            pull_policy = ["--pull", "never"] if self.offline else []
+            return ["docker", "run", *pull_policy, "--rm", "-i", "--network", "none", f"--memory={self.mem_mb}m", "--cpus=1",
                     "--pids-limit=64", "--read-only", "--tmpfs", "/tmp:size=16m", "-v", f"{workdir}:/work",
                     "-w", "/work", "--security-opt", "no-new-privileges", spec["image"], *inner]
         if self.backend == "unshare":
